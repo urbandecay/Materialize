@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Materialize
+Comment=Create PBR texture maps from images
+Exec=@MATERIALIZE_DESKTOP_COMMAND@ %f
+Icon=materialize-native
+Terminal=false
+Categories=Graphics;3DGraphics;
+MimeType=application/x-materialize-mtz;application/x-materialize-matproj;image/bmp;image/jpeg;image/png;image/tiff;image/x-tga;
+StartupNotify=true
+StartupWMClass=materialize

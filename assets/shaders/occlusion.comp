@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Bounding Box Software's Blit_Shader AO pass.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D normalMap;
+layout(binding = 1) uniform sampler2D depthMap;
+layout(rg32f, binding = 0) uniform image2D occlusionMap;
+
+const int directionCount = 99;
+const int sampleCount = 50;
+uniform vec2 directions[directionCount];
+uniform float spread;
+uniform float depth;
+uniform float normalY;
+uniform bool useNormal;
+uniform bool useDepth;
+uniform int firstDirection;
+uniform int lastDirection;
+uniform int firstRow;
+uniform int lastRow;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, firstRow);
+    ivec2 size = imageSize(occlusionMap);
+    if (pixel.x >= size.x || pixel.y >= lastRow)
+        return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec2 unityUv = vec2(uv.x, 1 - uv.y);
+    vec2 texel = vec2(1, -1) / vec2(size);
+    float center = useDepth ? sampleBaseLevel(depthMap, uv).r : 0;
+    vec2 jitter[sampleCount];
+    float reach[sampleCount];
+    float importance[sampleCount];
+    float totalImportance = 0;
+    for (int tap = 0; tap < sampleCount; ++tap) {
+        float index = float(tap + 1);
+        float progress = index / sampleCount;
+        precise vec2 seed = unityUv * 12.9898 + unityUv.yx * 78.233 + index * 137.9462;
+        jitter[tap] = fract(sin(seed) * 43758.5453) * (progress * 0.1);
+        reach[tap] = spread * progress;
+        importance[tap] = sqrt(1 - progress);
+        totalImportance += importance[tap];
+    }
+
+    vec2 result = firstDirection == 0 ? vec2(0) : imageLoad(occlusionMap, pixel).xy;
+    for (int direction = firstDirection; direction < lastDirection; ++direction) {
+        float slope = 0;
+        float horizon = 0;
+        for (int tap = 0; tap < sampleCount; ++tap) {
+            vec2 offset = directions[direction] * reach[tap] + jitter[tap];
+            vec2 location = fma(texel, offset, uv);
+            if (useNormal) {
+                vec2 sampleNormal = sampleBaseLevel(normalMap, location).rg * 2 - 1;
+                sampleNormal.y *= normalY;
+                slope += dot(sampleNormal, normalize(offset)) * importance[tap];
+            }
+            if (useDepth) {
+                float height = sampleBaseLevel(depthMap, location).r;
+                float rise = max(0, (height - center) * depth);
+                float distance = length(vec2(reach[tap], rise));
+                horizon = max(horizon, rise / max(10, distance));
+            }
+        }
+        slope /= totalImportance;
+        vec2 value = vec2(
+            sqrt(pow(clamp(slope + 1, 0, 1), 5) * pow(clamp(slope + 0.5, 0, 1), 0.2)),
+            1 - horizon);
+        // Each original direction stores its running average in an RGHalf render target.
+        result = unpackHalf2x16(packHalf2x16(fma(value - result, vec2(1.0 / float(direction + 1)), result)));
+    }
+    imageStore(occlusionMap, pixel, vec4(result, 0, 1));
+}

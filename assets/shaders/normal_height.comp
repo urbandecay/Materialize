@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Bounding Box Software's Blit_Height_From_Normal shader.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D normalMap;
+layout(r32f, binding = 0) uniform image2D slopeSumMap;
+
+const int directionCount = 99;
+uniform vec2 rayVectors[directionCount];
+uniform int sampleCount;
+uniform float spreadBoost;
+uniform float normalY;
+uniform int firstRow;
+uniform int lastRow;
+uniform int firstDirection;
+uniform int lastDirection;
+
+vec2 sampleJitter(vec2 uv, float index)
+{
+    precise vec2 seed = uv * 12.9898 + uv.yx * 78.233 + index * 137.9462;
+    return fract(sin(seed) * 43758.5453);
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, firstRow);
+    ivec2 size = imageSize(slopeSumMap);
+    if (pixel.x >= size.x || pixel.y >= lastRow)
+        return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec2 unityUv = vec2(uv.x, (size.y - pixel.y - 0.5) / size.y);
+    vec2 texel = vec2(1, -1) / vec2(size);
+    float sum = 0;
+    for (int sampleIndex = 1; sampleIndex <= sampleCount; ++sampleIndex) {
+        float progress = float(sampleIndex) / sampleCount;
+        precise vec2 jitter = sampleJitter(unityUv, float(sampleIndex)) * progress * 0.1;
+        float distance = progress * spreadBoost;
+        float sampleSum = 0;
+        for (int ray = firstDirection; ray < lastDirection; ++ray) {
+            vec2 offset = fma(rayVectors[ray], vec2(distance), jitter);
+            vec2 slope = sampleBaseLevel(normalMap, fma(offset, texel, uv)).rg * 2 - 1;
+            slope.y *= normalY;
+            sampleSum += dot(slope, offset) * inversesqrt(max(dot(offset, offset), 1e-12));
+        }
+        sum += sampleSum;
+    }
+    if (firstDirection > 0)
+        sum += imageLoad(slopeSumMap, pixel).r;
+    imageStore(slopeSumMap, pixel, vec4(sum));
+}

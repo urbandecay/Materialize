@@ -1,0 +1,36 @@
+set(materialize_share "@CMAKE_INSTALL_DATADIR@")
+cmake_path(ABSOLUTE_PATH materialize_share BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}")
+set(materialize_program "@CMAKE_INSTALL_BINDIR@/materialize")
+cmake_path(ABSOLUTE_PATH materialize_program BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}")
+
+# The Desktop Entry string escapes are decoded before the quoted Exec argument.
+string(REPLACE [[\]] [[\\\\]] MATERIALIZE_DESKTOP_EXEC "${materialize_program}")
+foreach(character IN ITEMS [["]] [[$]] [[`]])
+    string(REPLACE "${character}" "\\\\${character}" MATERIALIZE_DESKTOP_EXEC "${MATERIALIZE_DESKTOP_EXEC}")
+endforeach()
+string(REPLACE "%" "%%" MATERIALIZE_DESKTOP_EXEC "${MATERIALIZE_DESKTOP_EXEC}")
+string(REPLACE "\n" [[\n]] MATERIALIZE_DESKTOP_EXEC "${MATERIALIZE_DESKTOP_EXEC}")
+string(REPLACE "\t" [[\t]] MATERIALIZE_DESKTOP_EXEC "${MATERIALIZE_DESKTOP_EXEC}")
+set(MATERIALIZE_DESKTOP_COMMAND "\"${MATERIALIZE_DESKTOP_EXEC}\"")
+if(materialize_program MATCHES "%")
+    # GLib checks the first argument for an executable before expanding literal percents.
+    string(PREPEND MATERIALIZE_DESKTOP_COMMAND "env -- ")
+endif()
+
+set(desktop_file "${materialize_share}/applications/materialize-native.desktop")
+message(STATUS "Installing: $ENV{DESTDIR}${desktop_file}")
+configure_file("@CMAKE_CURRENT_SOURCE_DIR@/packaging/materialize-native.desktop.in" "$ENV{DESTDIR}${desktop_file}" @ONLY)
+list(APPEND CMAKE_INSTALL_MANIFEST_FILES "${desktop_file}")
+
+# Package managers refresh the target system's caches after installing a staged package.
+if("$ENV{DESTDIR}" STREQUAL "")
+    find_program(materialize_mime_tool update-mime-database)
+    if(materialize_mime_tool)
+        execute_process(COMMAND "${materialize_mime_tool}" "${materialize_share}/mime" COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+    find_program(materialize_desktop_tool update-desktop-database)
+    if(materialize_desktop_tool)
+        execute_process(COMMAND "${materialize_desktop_tool}" "${materialize_share}/applications" COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+    file(TOUCH_NOCREATE "${materialize_share}/icons/hicolor")
+endif()

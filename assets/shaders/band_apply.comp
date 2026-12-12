@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2DArray bands;
+layout(rgba8ui, binding = 0) writeonly uniform uimage2D outputMap;
+uniform float bandWeights[7];
+uniform vec3 normalLevels;
+uniform float inverseNormalWeightSum;
+uniform vec4 edgeShape;
+uniform vec2 edgeLevels;
+uniform float inverseEdgeWeightSum;
+uniform bool normalMap;
+uniform bool hasWeights;
+uniform bool directX;
+uniform int firstRow;
+uniform int lastRow;
+
+void main()
+{
+    ivec2 bandPixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 pixel = bandPixel + ivec2(0, firstRow);
+    if (pixel.x >= imageSize(outputMap).x || pixel.y >= lastRow)
+        return;
+
+    vec3 color = vec3(0);
+    if (hasWeights && normalMap) {
+        vec3 normalBands[7];
+        for (int i = 0; i < 7; ++i)
+            normalBands[i] = texelFetch(bands, ivec3(bandPixel, i), 0).rgb;
+        color = shapeNormal(combineNormalBands(normalBands, bandWeights, inverseNormalWeightSum), normalLevels, directX);
+    } else if (!normalMap) {
+        float edge = 0.5;
+        if (hasWeights) {
+            float edgeBands[7];
+            for (int i = 0; i < 7; ++i)
+                edgeBands[i] = texelFetch(bands, ivec3(bandPixel, i), 0).r;
+            edge = combineEdgeBands(edgeBands, bandWeights, inverseEdgeWeightSum);
+        }
+        color = vec3(shapeEdge(edge, edgeShape, edgeLevels));
+    }
+    imageStore(outputMap, pixel, uvec4(uvec3(clamp(color, 0, 1) * 255.0 + 0.5), 255));
+}

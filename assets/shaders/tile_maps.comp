@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Bounding Box Software's Blit_Seamless_Texture_Maker.
+#ifdef SPLAT_TILE
+layout(local_size_x = 8, local_size_y = 8) in;
+#else
+// Group consecutive samples along each Overlap row.
+layout(local_size_x = 32, local_size_y = 2) in;
+#endif
+layout(binding = 0) uniform sampler2D sourceMap;
+layout(binding = 1) uniform sampler2D heightWeights;
+#ifdef TILE_PREVIEW
+layout(rgba8, binding = 0) writeonly uniform image2D tiledColor;
+layout(r8, binding = 1) writeonly uniform image2D tiledGray;
+layout(r16, binding = 2) writeonly uniform image2D tiledGray16;
+uniform ivec2 tileSize;
+#else
+layout(r32ui, binding = 0) writeonly uniform uimage2D tiledMap;
+#endif
+
+uniform int firstRow, lastRow;
+uniform bool heightMap, normalMap, useHeight, singleChannel, highPrecision, halfOutput;
+uniform float normalRotation, falloff;
+uniform vec2 overlap, sourceScale;
+uniform int stampCount;
+uniform vec4 stampPositions[8];
+uniform vec4 stampTransforms[8];
+
+vec2 imageUv(vec2 uv)
+{
+    return vec2(uv.x, 1 - uv.y);
+}
+
+vec3 sampleSource(vec2 uv)
+{
+    return sampleBaseLevel(sourceMap, imageUv(uv)).rgb;
+}
+
+float sampleHeight(vec2 uv)
+{
+    return sampleBaseLevel(heightWeights, imageUv(uv)).r;
+}
+
+#ifndef SPLAT_TILE
+float blendWeight(float a, float b, float amount)
+{
+    precise float t = clamp(((b + amount) - (a + (1 - amount)) + falloff) * (1 / (falloff + falloff)), 0, 1);
+    return t * t * (3 - 2 * t);
+}
+
+float joinHeight(float a, float b, float amount)
+{
+    precise float result = max(a + (1 - amount), b + amount) - 1 + min(amount, 1 - amount);
+    return result;
+}
+
+vec3 blendSource(vec2 first, vec2 second, float amount)
+{
+    if (amount == 0)
+        return sampleSource(first);
+    if (amount == 1)
+        return sampleSource(second);
+    return mix(sampleSource(first), sampleSource(second), amount);
+}
+
+vec3 overlapTile(vec2 uv)
+{
+    vec2 crop = 1 - overlap;
+    precise vec2 first = uv * crop;
+    precise vec2 second = (fract(uv - overlap) + overlap) * crop;
+    vec2 inverse = vec2(overlap.x > 0 ? 1 / overlap.x : 0, overlap.y > 0 ? 1 / overlap.y : 0);
+    precise vec2 mask = clamp((1 - uv - crop) * inverse, 0, 1);
+    // Outside the blend, identical coordinates and zero masks give the first color sample full weight.
+    bvec2 sameTap = equal(first, second);
+    if (all(sameTap) && all(equal(mask, vec2(0))) && !(heightMap && useHeight))
+        return sampleSource(first);
+
+    vec2 b = vec2(second.x, first.y);
+    vec2 c = vec2(first.x, second.y);
+
+    // Without Height blending the weight texture contains a single neutral texel.
+    float h00 = 0.5, h10 = 0.5, h01 = 0.5, h11 = 0.5;
+    if (useHeight) {
+        h00 = sampleHeight(first);
+        h10 = sameTap.x ? h00 : sampleHeight(b);
+        h01 = sameTap.y ? h00 : sampleHeight(c);
+        h11 = sameTap.x ? h01 : sameTap.y ? h10 : sampleHeight(second);
+    }
+    float upper = joinHeight(h00, h10, mask.x);
+    float lower = joinHeight(h01, h11, mask.x);
+    if (heightMap && useHeight)
+        return vec3(joinHeight(upper, lower, mask.y));
+
+    // Skip source samples that have zero weight.
+    float vertical = blendWeight(upper, lower, mask.y);
+    if (vertical == 0)
+        return blendSource(first, b, blendWeight(h00, h10, mask.x));
+    if (vertical == 1)
+        return blendSource(c, second, blendWeight(h01, h11, mask.x));
+    vec3 a = blendSource(first, b, blendWeight(h00, h10, mask.x));
+    vec3 d = blendSource(c, second, blendWeight(h01, h11, mask.x));
+    return mix(a, d, vertical);
+}
+#else
+vec4 storeStamp(vec4 value)
+{
+    if (highPrecision)
+        return vec4(unpackHalf2x16(packHalf2x16(value.xy)), unpackHalf2x16(packHalf2x16(value.zw)));
+    return roundEven(clamp(value, 0, 1) * 255) / 255;
+}
+
+vec2 rotate(vec2 position, float cosine, float sine)
+{
+    precise vec2 result = fma(vec2(cosine), position, sine * vec2(-position.y, position.x));
+    return result;
+}
+
+vec3 splatTile(vec2 uv)
+{
+    float edge = heightMap ? 0.26 : falloff;
+    float inverseBlendWidth = 1 / (edge + edge);
+    vec3 result = vec3(0);
+    float targetHeight = 0;
+    for (int stamp = 0; stamp < stampCount; ++stamp) {
+        vec4 position = stampPositions[stamp];
+        vec4 transform = stampTransforms[stamp];
+        vec2 localUv = uv - position.xy;
+        for (int dy = 1; dy >= -1; --dy) {
+            for (int dx = 1; dx >= -1; --dx) {
+                vec2 local = rotate((localUv + vec2(dx, dy)) * transform.xy, transform.z, transform.w);
+                precise vec2 mask = 1 - clamp(2 * abs(local), 0, 1);
+                precise float maskEdge = fma(mask.x, mask.y, -0.1);
+                if (maskEdge <= 0 && targetHeight >= edge)
+                    continue;
+
+                precise vec2 sampleAt = fma(local, sourceScale, position.zw) + 0.5;
+                precise float strength = 0;
+                if (maskEdge > 0) {
+                    float height = sampleHeight(sampleAt);
+                    strength = (height + 0.2) * pow(clamp(maskEdge * 2, 0, 1), 0.3);
+                }
+                precise float coverage = clamp((mask.x * mask.y) * 10, 0, 1);
+                precise float patchHeight = coverage * strength;
+                precise float t = clamp((fma(-strength, coverage, targetHeight) + edge) * inverseBlendWidth, 0, 1);
+                precise float keep = t * t * fma(-2, t, 3);
+                if (keep < 1) {
+                    vec3 stampColor = sampleSource(sampleAt);
+                    if (normalMap)
+                        stampColor.xy = fma(rotate(stampColor.xy * 2 - 1, transform.z, transform.w * normalRotation),
+                            vec2(0.5), vec2(0.5));
+                    result = fma(vec3(keep), result - stampColor, stampColor);
+                }
+                targetHeight = max(targetHeight, patchHeight);
+            }
+        }
+        // Preserve the ARGB32 or ARGBHalf rounding between the original stamp passes.
+        vec4 stored = storeStamp(vec4(result, 1 / (targetHeight + 1)));
+        result = stored.rgb;
+        targetHeight = 1 / stored.a - 1;
+    }
+    return result;
+}
+#endif
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, firstRow);
+#ifdef TILE_PREVIEW
+    ivec2 size = tileSize;
+#else
+    ivec2 size = imageSize(tiledMap);
+#endif
+    if (pixel.x >= size.x || pixel.y >= lastRow)
+        return;
+
+    vec2 uv = vec2(pixel.x + 0.5, size.y - pixel.y - 0.5) / vec2(size);
+#ifdef SPLAT_TILE
+    vec3 color = splatTile(uv);
+#else
+    vec3 color = overlapTile(uv);
+    if (highPrecision)
+        color.r = unpackHalf2x16(packHalf2x16(color.rg)).x;
+#endif
+
+    vec3 bytes = roundEven(clamp(color, 0, 1) * 255);
+#ifdef TILE_PREVIEW
+    if (halfOutput) {
+        // The viewport can reuse its color image format and read only the two bytes of each half-float.
+        uint bits = packHalf2x16(vec2(color.r, 0));
+        vec2 encoded = vec2(bits & 255u, bits >> 8) / 255;
+        imageStore(tiledColor, pixel, vec4(encoded, 0, 1));
+    } else if (highPrecision) {
+        float level = float(uint(clamp(color.r, 0, 1) * 65535 + 0.5));
+        imageStore(tiledGray16, pixel, vec4(level / 65535, 0, 0, 1));
+    } else if (singleChannel) {
+        imageStore(tiledGray, pixel, vec4(bytes.r / 255, 0, 0, 1));
+    } else {
+        imageStore(tiledColor, pixel, vec4(bytes / 255, 1));
+    }
+#else
+    uint stored;
+    if (halfOutput) {
+        stored = packHalf2x16(vec2(color.r, 0));
+    } else if (highPrecision) {
+        stored = uint(clamp(color.r, 0, 1) * 65535 + 0.5);
+    } else {
+        uvec3 rgb = uvec3(bytes);
+        stored = singleChannel ? rgb.r : (0xff000000u | (rgb.r << 16) | (rgb.g << 8) | rgb.b);
+    }
+    imageStore(tiledMap, pixel, uvec4(stored, 0, 0, 0));
+#endif
+}

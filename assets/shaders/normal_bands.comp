@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D sourceBand;
+layout(binding = 0) writeonly uniform image2D destinationBand;
+uniform int offsets[7];
+uniform float fractions[7];
+uniform float weights[7];
+uniform float normalization;
+uniform bool horizontal;
+uniform int firstRow;
+uniform int lastRow;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, firstRow);
+    ivec2 size = imageSize(destinationBand);
+    if (pixel.x >= size.x || pixel.y >= lastRow)
+        return;
+
+    int dimension = horizontal ? size.x : size.y;
+    int coord = horizontal ? pixel.x : pixel.y;
+    precise vec3 sum = vec3(0);
+    for (int tap = 0; tap < 7; ++tap) {
+        int first = coord + offsets[tap];
+        if (first >= dimension)
+            first -= dimension;
+        int second = first + 1;
+        if (second == dimension)
+            second = 0;
+        ivec2 firstPixel = horizontal ? ivec2(first, pixel.y) : ivec2(pixel.x, first);
+        vec3 a = texelFetch(sourceBand, firstPixel, 0).rgb;
+        if (fractions[tap] != 0) {
+            ivec2 secondPixel = horizontal ? ivec2(second, pixel.y) : ivec2(pixel.x, second);
+            vec3 b = texelFetch(sourceBand, secondPixel, 0).rgb;
+            a += (b - a) * fractions[tap];
+        }
+        sum += a * weights[tap];
+    }
+    sum = clamp(sum * normalization, 0, 1);
+    // Round each pass to the format used by the authored render textures.
+    vec2 rg = unpackHalf2x16(packHalf2x16(sum.rg));
+    vec2 ba = unpackHalf2x16(packHalf2x16(vec2(sum.b, 1)));
+    imageStore(destinationBand, pixel, vec4(rg, ba));
+}

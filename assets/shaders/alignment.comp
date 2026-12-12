@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Bounding Box Software's Blit_Alignment.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D sourceMap;
+layout(binding = 1) uniform sampler1D perspectiveColumns;
+layout(binding = 2) uniform sampler1D perspectiveRows;
+layout(rgba8, binding = 0) writeonly uniform image2D colorMap;
+layout(r16f, binding = 1) writeonly uniform image2D halfMap;
+layout(r8, binding = 2) writeonly uniform image2D grayMap;
+
+uniform int pass, firstRow, lastRow, sourceLastLevel;
+uniform bool highPrecision, grayscale;
+uniform bvec2 perspectiveAxes;
+uniform float aspect, lens, anisotropy;
+uniform vec2 corners[4];
+
+float lensFactor(vec2 distortion)
+{
+    precise float radiusSquared = distortion.x * distortion.x + distortion.y * distortion.y;
+    precise float factor = (1 + radiusSquared * lens) * (1 - 0.5 * lens);
+    return factor;
+}
+
+vec2 cornerUv(vec2 uv)
+{
+    precise vec2 top = corners[0] + (corners[1] - corners[0]) * uv.x;
+    precise vec2 bottom = corners[2] + (corners[3] - corners[2]) * uv.x;
+    precise vec2 result = top + (bottom - top) * uv.y;
+    return result;
+}
+
+vec3 sampleSource(vec2 uv, int level, bool repeat)
+{
+    // Interpolate in float before storing to UNORM8. Some implementations round
+    // filtered UNORM8 texture reads before returning them to the shader.
+    // Use the base size so the level can vary across invocations on llvmpipe.
+    ivec2 size = max(ivec2(1), textureSize(sourceMap, 0) >> level);
+    vec2 pos = d3dLinearTexel(repeat ? fract(uv) : uv, size);
+    if (!repeat)
+        pos = clamp(pos, vec2(0), vec2(size - 1));
+    vec2 base = floor(pos);
+    vec2 w = pos - base;
+    ivec2 first = ivec2(base);
+    first += ivec2(lessThan(first, ivec2(0))) * size;
+    ivec2 next = first + 1;
+    next *= ivec2(lessThan(next, size));
+
+    vec3 a = texelFetch(sourceMap, first, level).rgb;
+    vec3 b = texelFetch(sourceMap, ivec2(next.x, first.y), level).rgb;
+    vec3 c = texelFetch(sourceMap, ivec2(first.x, next.y), level).rgb;
+    vec3 d = texelFetch(sourceMap, next, level).rgb;
+    precise vec3 upper = a + (b - a) * w.x;
+    precise vec3 lower = c + (d - c) * w.x;
+    precise vec3 color = upper + (lower - upper) * w.y;
+    return color;
+}
+
+vec3 sampleMip(vec2 uv, float lod)
+{
+    int level = int(lod);
+    float blend = lod - level;
+    vec3 low = sampleSource(uv, level, true);
+    return blend > 0 ? mix(low, sampleSource(uv, level + 1, true), blend) : low;
+}
+
+vec3 sampleLens(vec2 uv, vec2 size)
+{
+    vec2 offset = uv - 0.5;
+    vec2 distortion = offset * vec2(aspect, 1);
+    float correction = lensFactor(distortion);
+    precise vec2 at = 0.5 + offset * correction;
+    if (sourceLastLevel == 0)
+        return sampleSource(at, 0, !highPrecision);
+
+    // The compute shader explicitly evaluates the source footprint of the lens warp.
+    float slope = 2 * lens * (1 - 0.5 * lens);
+    vec2 dx = (vec2(correction, 0) + offset * (slope * distortion.x * aspect)) / size.x;
+    vec2 dy = (vec2(0, correction) + offset * (slope * distortion.y)) / size.y;
+    TextureFootprint footprint = textureFootprint(vec2(textureSize(sourceMap, 0)), dx, dy,
+        anisotropy, float(sourceLastLevel));
+    vec2 tap = at - footprint.stepUv * (0.5 * (footprint.samples - 1));
+    vec3 sum = sampleMip(tap, footprint.lod);
+    for (int i = 1; i < footprint.samples; ++i) {
+        tap += footprint.stepUv;
+        sum += sampleMip(tap, footprint.lod);
+    }
+    return sum / footprint.samples;
+}
+
+void main()
+{
+    ivec2 size = highPrecision ? imageSize(halfMap) : grayscale ? imageSize(grayMap) : imageSize(colorMap);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, firstRow);
+    if (pixel.x >= size.x || pixel.y >= lastRow)
+        return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec3 color;
+    if (pass == 0) {
+        color = sampleLens(uv, vec2(size));
+    } else {
+        vec2 sampleAt = uv;
+        if (pass == 1) {
+            sampleAt = cornerUv(uv);
+        } else {
+            if (perspectiveAxes.x)
+                sampleAt.x = texelFetch(perspectiveColumns, pixel.x, 0).r;
+            if (perspectiveAxes.y)
+                sampleAt.y = texelFetch(perspectiveRows, pixel.y, 0).r;
+        }
+        color = sampleSource(sampleAt, 0, false);
+    }
+    if (highPrecision) {
+        float value = unpackHalf2x16(packHalf2x16(color.rg)).x;
+        imageStore(halfMap, pixel, vec4(value, 0, 0, 1));
+    } else {
+        precise vec3 quantized = floor(clamp(color, 0, 1) * 255 + 0.5) / 255;
+        if (grayscale)
+            imageStore(grayMap, pixel, vec4(quantized.r, 0, 0, 1));
+        else
+            imageStore(colorMap, pixel, vec4(quantized, 1));
+    }
+}

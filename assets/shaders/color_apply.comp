@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D sourceMap;
+layout(binding = 1) uniform sampler2D detailMap;
+layout(binding = 2) uniform sampler2D filteredMap;
+layout(binding = 3) uniform sampler2D metallicMap;
+layout(rgba8ui, binding = 0) writeonly uniform uimage2D outputMap;
+uniform int firstRow;
+uniform int lastRow;
+
+vec3 sourceSample(sampler2D map, ivec2 pixel, ivec2 size)
+{
+    ivec2 inputSize = textureSize(map, 0);
+    if (inputSize == size)
+        return texelFetch(map, pixel, 0).rgb;
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec2 texel = d3dLinearTexel(uv, inputSize);
+    return textureLod(map, (texel + 0.5) / vec2(inputSize), 0).rgb;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, firstRow);
+    ivec2 size = imageSize(outputMap);
+    if (pixel.x >= size.x || pixel.y >= lastRow)
+        return;
+
+    vec3 source = sourceSample(sourceMap, pixel, size);
+    vec3 detail = texelFetch(detailMap, pixel, 0).rgb;
+    vec3 filtered = texelFetch(filteredMap, pixel, 0).rgb;
+    vec3 color = propertyView == 0 ? editDiffuse(source, detail, filtered) :
+        vec3(editProperty(source, detail, filtered, sourceSample(metallicMap, pixel, size).r, false));
+    imageStore(outputMap, pixel, uvec4(uvec3(color * 255.0 + 0.5), 255));
+}

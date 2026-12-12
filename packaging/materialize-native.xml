@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-materialize-mtz">
+    <comment>Materialize project (MTZ)</comment>
+    <sub-class-of type="application/xml"/>
+    <generic-icon name="materialize-native"/>
+    <!-- Crystallography files also use .mtz. Identify the Materialize XML by its contents. -->
+    <magic priority="70">
+      <match type="string" value="&lt;ProjectObject" offset="0:511">
+        <match type="string" value="&lt;heightMapPath" offset="0:8191"/>
+        <match type="string" value="&lt;diffuseMapOriginalPath" offset="0:8191"/>
+      </match>
+    </magic>
+  </mime-type>
+  <mime-type type="application/x-materialize-matproj">
+    <comment>Materialize project (MATPROJ)</comment>
+    <generic-icon name="materialize-native"/>
+    <glob pattern="*.matproj"/>
+    <magic priority="70">
+      <match type="string" value="MTLZ" offset="0"/>
+    </magic>
+  </mime-type>
+</mime-info>

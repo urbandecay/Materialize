@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-only
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) uniform writeonly imageCube filteredBackground;
+uniform samplerCube reflectionProbe;
+
+vec3 cubeDirection(int face, vec2 uv)
+{
+    switch (face) {
+    case 0: return vec3(1, -uv.y, -uv.x);
+    case 1: return vec3(-1, -uv.y, uv.x);
+    case 2: return vec3(uv.x, 1, uv.y);
+    case 3: return vec3(uv.x, -1, -uv.y);
+    case 4: return vec3(uv.x, -uv.y, 1);
+    default: return vec3(-uv.x, -uv.y, -1);
+    }
+}
+
+void main()
+{
+    ivec3 pixel = ivec3(gl_GlobalInvocationID);
+    vec2 uv = (vec2(pixel.xy) + 0.5) * (2.0 / vec2(imageSize(filteredBackground))) - 1;
+    vec3 direction = safeNormalize(cubeDirection(pixel.z, uv));
+    imageStore(filteredBackground, pixel, vec4(blurBackground(reflectionProbe, direction), 1));
+}

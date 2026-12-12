@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D sourceHeight;
+layout(r32f, binding = 0) writeonly uniform image2D destination;
+uniform vec2 texelDirection;
+uniform float blurSpread;
+uniform float weights[63];
+uniform float inverseWeightSum;
+uniform int radius;
+uniform int firstRow;
+uniform int lastRow;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, firstRow);
+    ivec2 size = imageSize(destination);
+    if (pixel.x >= size.x || pixel.y >= lastRow)
+        return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    precise float value = 0;
+    for (int offset = 1 - radius; offset < radius; ++offset) {
+        vec2 tap = fma(offset * texelDirection, vec2(blurSpread), uv);
+        value += sampleBaseLevel(sourceHeight, tap).r * weights[offset + radius - 1];
+    }
+    precise float centered = fma(value, inverseWeightSum, -0.5);
+    imageStore(destination, pixel, vec4(clamp(centered + 0.5, 0, 1), 0, 0, 1));
+}
