@@ -23,6 +23,8 @@ out Surface {
 uniform sampler2D heights;
 uniform vec4 tiling;
 uniform float displacement;
+uniform float shellDepth;
+uniform int shape;
 uniform float displacementOffset;
 uniform bool topProjection;
 uniform mat3 modelTransform;
@@ -74,6 +76,18 @@ void main()
         surface.topBitangent = safeNormalize(cross(worldNormal, surface.topTangent));
     }
 
+    // Cover rays entering the open plane through a side of the slab.
+    // Back-project its base onto the outer sheet, then clip in chart space
+    // during tracing. A displaced base keeps its original parameterization.
+    if (shellDepth > 0 && shape == 1 && displacement == 0) {
+        vec3 eye = inverse(modelTransform) * cameraPosition;
+        vec2 low = min(vec2(0), eye.xy + 5.0);
+        vec2 high = max(vec2(0), eye.xy - 5.0);
+        vec2 extension = mix(low, high, surface.local.xy * 0.1 + 0.5)
+            * min(1.0, shellDepth / max(eye.z, 0.001));
+        surface.local.xy += extension;
+        surface.uv += extension * vec2(-0.1, 0.1);
+    }
     float depth = 0;
     if (displacement != 0) {
         float height = sampleBaseLevel(heights, surfaceUv(surface.uv)).r;
@@ -83,7 +97,7 @@ void main()
         }
         depth = (height - displacementOffset) * displacement;
     }
-    surface.world = modelTransform * (surface.local + surface.normal * depth);
+    surface.world = modelTransform * (surface.local + surface.normal * (depth + shellDepth));
     surface.vertexLight = frame ? vertexPointLight(surface.world, worldNormal) : vec3(0);
     vec3 view = surface.world - cameraPosition;
     surface.distance = view.z;

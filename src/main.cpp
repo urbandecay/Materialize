@@ -28,6 +28,11 @@ int main(int argc, char **argv)
             option == "--help" || option == "--help-all" || option == "-h" ||
             option == "--version" || option == "-v";
     });
+    // Older builds injected this into their restart environment. Qt's GLX
+    // backing store can invalidate the EGL preview and trigger 640px rendering.
+    if (!headless && qEnvironmentVariableIsSet("MATERIALIZE_RESTART_DIR") &&
+        qgetenv("QT_WIDGETS_RHI") == "1" && !qEnvironmentVariableIsSet("QT_WIDGETS_RHI_BACKEND"))
+        qunsetenv("QT_WIDGETS_RHI");
     std::unique_ptr<QCoreApplication> app;
     if (headless)
         app = std::make_unique<QCoreApplication>(argc, argv);
@@ -106,7 +111,24 @@ int main(int argc, char **argv)
         palette.setColor(QPalette::Highlight, QColor("#737373"));
         palette.setColor(QPalette::HighlightedText, Qt::white);
         QApplication::setPalette(palette);
+        const auto restartDir = qEnvironmentVariable("MATERIALIZE_RESTART_DIR");
+        qunsetenv("MATERIALIZE_RESTART_DIR");
         Window window;
+        if (!restartDir.isEmpty()) {
+            const QDir session(restartDir);
+            try {
+                window.restoreSession(session);
+                window.show();
+                QFile ready(session.filePath("ready"));
+                if (!ready.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+                    throw Error("The restart session expired.");
+            } catch (...) {
+                QFile failed(session.filePath("failed"));
+                failed.open(QIODevice::WriteOnly | QIODevice::NewOnly);
+                throw;
+            }
+            return app->exec();
+        }
         if (positional.isEmpty())
             window.playWelcome();
         window.show();

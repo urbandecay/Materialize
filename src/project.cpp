@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "project.h"
+#include "cone.h"
 #include "parallel_rows.h"
 #include "tiff.h"
 
@@ -474,6 +475,14 @@ struct PreviewField {
     float maximum;
 };
 
+Relief readRelief(const QString &id)
+{
+    for (size_t i = 0; i < reliefIds.size(); ++i)
+        if (id == reliefIds[i])
+            return static_cast<Relief>(i);
+    return Relief::Off;
+}
+
 constexpr std::array previewFields = {
     PreviewField{"TexTilingX", &PreviewSettings::tilingX, 0.1f, 8},
     PreviewField{"TexTilingY", &PreviewSettings::tilingY, 0.1f, 8},
@@ -482,6 +491,10 @@ constexpr std::array previewFields = {
     PreviewField{"Metallic", &PreviewSettings::metallic, 0, 2},
     PreviewField{"Smoothness", &PreviewSettings::smoothness, 0, 2},
     PreviewField{"Parallax", &PreviewSettings::parallax, 0, 2},
+    PreviewField{"ReliefStrength", &PreviewSettings::strength, 0, 1},
+    PreviewField{"ReliefSamples", &PreviewSettings::samples, 8, 128},
+    PreviewField{"ReliefRefinement", &PreviewSettings::refinement, 1, 16},
+    PreviewField{"ReliefAdaptive", &PreviewSettings::adaptive, 0, 1},
     PreviewField{"EdgePower", &PreviewSettings::edge, 0, 2},
     PreviewField{"AOPower", &PreviewSettings::occlusion, 0, 2},
     PreviewField{"LightR", &PreviewSettings::lightR, 0, 1},
@@ -800,10 +813,11 @@ Material legacyProject(const QByteArray &xml, const QFileInfo &project, const QF
     for (const auto &[tool, tag] : legacyGroups)
         material.settings[index(tool)] = legacyParameters(tool, root.firstChildElement(tag));
     const auto mat = root.firstChildElement("MatS");
+    material.preview.relief = readRelief(element(mat, "ReliefMode"));
     for (const auto &field : previewFields) {
         bool valid;
         const float value = element(mat, field.name).toFloat(&valid);
-        if (valid)
+        if (valid && std::isfinite(value))
             material.preview.*(field.member) = std::clamp(value, field.minimum, field.maximum);
     }
     // The Unity project's normal convention was an application preference.
@@ -973,6 +987,7 @@ void writeLegacyProject(const Material &material, const QString &requestedPath, 
     }
 
     xml.writeStartElement("MatS");
+    xml.writeTextElement("ReliefMode", reliefIds.at(index(material.preview.relief)));
     for (const auto &field : previewFields) {
         const auto text = QString::number(material.preview.*(field.member), 'g', 9);
         xml.writeTextElement(field.name, text);
@@ -1527,6 +1542,7 @@ Material readProject(const QString &path, bool legacyDirectX, QStringList *unrea
         const auto root = metadata.object();
         material.directX = root.value("directX").toBool();
         const auto view = root.value("materialPreview").toObject();
+        material.preview.relief = readRelief(view.value("ReliefMode").toString());
         const int previousTiling = std::clamp(root.value("tiling").toInt(1), 1, 8);
         material.preview.tilingX = previousTiling;
         material.preview.tilingY = previousTiling;
@@ -1598,7 +1614,7 @@ void writeProject(const Material &material, const QString &path, const QString &
     QJsonObject settings;
     for (std::size_t i = 0; i < material.settings.size(); ++i)
         settings.insert(toolInfo(static_cast<Tool>(i)).id, material.settings[i]);
-    QJsonObject view;
+    QJsonObject view{{"ReliefMode", reliefIds.at(index(material.preview.relief))}};
     for (const auto &field : previewFields)
         view.insert(field.name, material.preview.*(field.member));
     QJsonObject metadata{{"directX", material.directX}, {"materialPreview", view}, {"tools", settings}};
@@ -1665,7 +1681,7 @@ QStringList projectPaths(const Material &material, const QString &path, const QS
     return paths;
 }
 
-QStringList exportPaths(const Material &material, const QString &stem, const QString &extension)
+QStringList exportPaths(const Material &material, const QString &stem, const QString &extension, bool includeCone)
 {
     QStringList paths;
     for (std::size_t i = 0; i < material.maps.size(); ++i) {
@@ -1674,12 +1690,14 @@ QStringList exportPaths(const Material &material, const QString &stem, const QSt
     }
     if (!material[Map::Source].isNull() && material[Map::Diffuse].isNull())
         paths.push_back(stem + "_diffuse." + suffix(extension));
+    if (includeCone)
+        paths.append(conePaths(stem, material.preview.relief));
     return paths;
 }
 
-void exportMaps(const Material &material, const QString &stem, const QString &extension)
+void exportMaps(const Material &material, const QString &stem, const QString &extension, bool includeCone)
 {
-    const auto paths = exportPaths(material, stem, extension);
+    const auto paths = exportPaths(material, stem, extension, includeCone);
     if (paths.isEmpty())
         throw Error("Import or generate a map before exporting.");
 
@@ -1723,8 +1741,21 @@ void exportMaps(const Material &material, const QString &stem, const QString &ex
             ++output;
         }
     }
-    if (output != pending.end())
+    if (!material[Map::Source].isNull() && material[Map::Diffuse].isNull()) {
         writeImageContent(material[Map::Source], *output->file, output->path);
+        ++output;
+    }
+    if (includeCone) {
+        const auto mode = material.preview.relief;
+        const auto cone = generateCone(material[Map::Height], mode);
+        if (cone.image.isNull())
+            throw Error(cone.error);
+        writeImageContent(cone.image, *output->file, output->path);
+        ++output;
+        const auto data = coneMetadata(cone, mode);
+        if (output->file->write(data) != data.size())
+            throw Error(fileMessage(output->path, output->file->errorString()));
+    }
 
     for (auto entry = pending.begin(); entry != pending.end(); ++entry) {
         if (entry->file->commit())

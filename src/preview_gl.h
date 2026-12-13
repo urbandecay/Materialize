@@ -61,6 +61,7 @@ struct PreviewScene {
     NormalLevels normalLevels{};
     QQuaternion lightOrientation{};
     const NormalComparison *normalComparison = nullptr;
+    QImage cone;
 
     bool hasLiveAlignment() const;
 };

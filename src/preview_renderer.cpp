@@ -145,9 +145,8 @@ float fifthPower(float v)
 }
 
 Vec lightSurface(Vec albedo, Vec normal, Vec view, Vec diffuseLighting, Vec reflection,
-    float metallic, float smoothness)
+    float metallic, float smoothness, Vec ray, Vec illumination)
 {
-    // The shipped forward pass uses the indirect portion of Unity's gamma-space Standard BRDF.
     constexpr float dielectric = gammaDielectricReflectance;
     const Vec specColor = albedo * metallic + flat(dielectric * (1 - metallic));
     const float transmission = (1 - dielectric) * (1 - metallic);
@@ -159,7 +158,28 @@ Vec lightSurface(Vec albedo, Vec normal, Vec view, Vec diffuseLighting, Vec refl
     const float grazing = unit(smoothness + 1 - transmission);
     const Vec probeFresnel = specColor + (flat(grazing) - specColor) * fifthPower(1 - nv);
     const float surfaceReduction = 1 - 0.28f * roughness * perceptual;
-    return mult(diffuse, diffuseLighting) + mult(reflection, probeFresnel) * surfaceReduction;
+    const Vec indirect = mult(diffuse, diffuseLighting) + mult(reflection, probeFresnel) * surfaceReduction;
+    if (illumination.isNull())
+        return indirect;
+    const float squared = std::max(ray.lengthSquared(), 1e-6f);
+    const Vec light = ray / std::sqrt(squared);
+    const float nl = unit(dot(normal, light));
+    if (nl <= 0)
+        return indirect;
+
+    // Unity Standard in gamma space, mirrored in material.frag.
+    const Vec h = (light + view).normalized();
+    const float nh = unit(dot(normal, h));
+    const float lh = unit(dot(light, h));
+    const float scatter = 2 * perceptual * lh * lh - 0.5f;
+    const float disney = (1 + scatter * fifthPower(1 - nl)) * (1 + scatter * fifthPower(1 - nv));
+    const float a2 = roughness * roughness;
+    const float d = nh * nh * (a2 - 1) + 1;
+    const float visibility = 0.5f / (2 * nl * nv * (1 - roughness) + (nl + nv) * roughness + 1e-5f);
+    const float ggx = std::sqrt(std::max(1e-4f, visibility * a2 / (d * d + 1e-7f)));
+    const Vec fresnel = specColor + (flat(1) - specColor) * fifthPower(1 - lh);
+    const Vec radiance = illumination * (nl / (1 + vertexLightAttenuation * squared));
+    return indirect + mult(radiance, diffuse * disney + fresnel * ggx);
 }
 
 } // namespace
@@ -397,7 +417,7 @@ try {
         request.diffuseLevels, request.propertyLevels, request.alignment,
         request.reveal, interactive, !effects.enabled, request.fallbackSmoothness,
         textureMipmaps, request.heightLevels, request.normalLevels, preview_geometry::lightRotation(motion.light),
-        view != View::Texture && request.normalComparison ? &*request.normalComparison : nullptr};
+        view != View::Texture && request.normalComparison ? &*request.normalComparison : nullptr, request.cone};
     const auto useCpuQuality = [&] {
         accelerated = false;
         provisional = needsFirstPass;
@@ -551,7 +571,7 @@ void PreviewRenderer::renderSoftware(const PreviewScene &scene, QImage &image, c
     const auto &[display, view, camera, pose, framePose, environmentRotation, lightPosition, lightColor,
         settings, material, environment, rawSource, rawComparison, previewField, edgeLevels, occlusionLevels, diffuseLevels,
         propertyLevels, alignment, reveal, interacting, multisample, fallbackSmoothness, textureMipmaps,
-        heightLevels, normalLevels, lightOrientation, normalComparison] = scene;
+        heightLevels, normalLevels, lightOrientation, normalComparison, cone] = scene;
     const bool previewMap = view == View::Texture;
     if (previewMap) {
         // Convert only for software sampling. OpenGL prepares its own upload from the original map.
@@ -770,7 +790,8 @@ void PreviewRenderer::renderSoftware(const PreviewScene &scene, QImage &image, c
             return rgb;
         }
 
-        const Vec eye = -camera.ray(display, pixelCenter).normalized();
+        const Vec cameraRay = camera.ray(display, pixelCenter);
+        const Vec eye = -cameraRay.normalized();
         const auto &basis = surface.basis;
         const QVector2D uv = uvTransform(surface.uv, settings);
         const QVector2D dx = gradients.dx.toVector2D() * uvScale;
@@ -818,8 +839,9 @@ void PreviewRenderer::renderSoftware(const PreviewScene &scene, QImage &image, c
         const Vec emission = emissionDirection.isNull() ? Vec() :
             environment.ambientEmission(environmentRotation.inverse(emissionDirection));
         const Vec diffuseLighting = surface.frame ? gammaVertexLighting(surface.vertexLight) * occlusion : Vec();
-        return lightSurface(albedo, n, eye, diffuseLighting,
-            reflection, metal, smooth) + mult(albedo, emission) * (occlusion * 0.5f);
+        const Vec lightRay = lightPosition - camera.position - cameraRay / surface.reciprocalDepth;
+        return lightSurface(albedo, n, eye, diffuseLighting, reflection, metal, smooth,
+            lightRay, surface.frame ? Vec() : illumination) + mult(albedo, emission) * (occlusion * 0.5f);
     };
 
     if (previewCancelled(cancel))

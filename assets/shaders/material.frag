@@ -65,6 +65,9 @@ uniform bool frame;
 uniform bool flipNormalGreen;
 uniform mat3 inverseEnvironment;
 uniform vec3 cameraPosition;
+uniform vec3 lightPosition;
+uniform vec3 illumination;
+uniform float vertexLightAttenuation;
 #ifdef MATERIAL_DEFAULT_PROPERTIES
 uniform vec4 propertyDefaults;
 #endif
@@ -142,7 +145,31 @@ vec3 lightSurface(vec3 albedo, vec3 normal, vec3 view, vec3 diffuseLighting, vec
     float grazing = clamp(smoothness + 1 - transmission, 0, 1);
     vec3 probeFresnel = mix(specColor, vec3(grazing), fifthPower(1 - nv));
     float surfaceReduction = 1 - 0.28 * roughness * perceptual;
-    return diffuse * diffuseLighting + reflection * probeFresnel * surfaceReduction;
+    vec3 indirect = diffuse * diffuseLighting + reflection * probeFresnel * surfaceReduction;
+    // The backing frame already receives vertex lighting. Shade the material
+    // per pixel so its mapped normals affect both diffuse and glossy light.
+    if (frame)
+        return indirect;
+    vec3 ray = lightPosition - surface.world;
+    float squared = max(dot(ray, ray), 1e-6);
+    vec3 light = ray * inversesqrt(squared);
+    float nl = clamp(dot(normal, light), 0, 1);
+    if (nl <= 0)
+        return indirect;
+
+    // Unity Standard in gamma space, mirrored in preview_renderer.cpp.
+    vec3 h = safeNormalize(light + view);
+    float nh = clamp(dot(normal, h), 0, 1);
+    float lh = clamp(dot(light, h), 0, 1);
+    float scatter = 2 * perceptual * lh * lh - 0.5;
+    float disney = (1 + scatter * fifthPower(1 - nl)) * (1 + scatter * fifthPower(1 - nv));
+    float a2 = roughness * roughness;
+    float d = nh * nh * (a2 - 1) + 1;
+    float visibility = 0.5 / (2 * nl * nv * (1 - roughness) + (nl + nv) * roughness + 1e-5);
+    float ggx = sqrt(max(1e-4, visibility * a2 / (d * d + 1e-7)));
+    vec3 fresnel = mix(specColor, vec3(1), fifthPower(1 - lh));
+    vec3 radiance = illumination * (nl / (1 + vertexLightAttenuation * squared));
+    return indirect + radiance * (diffuse * disney + fresnel * ggx);
 }
 
 #ifdef MAP_EDITOR_VIEW
@@ -284,6 +311,17 @@ void main()
 
     vec2 uv = tiledUv(surface.uv);
     vec2 uvDx = dFdx(uv), uvDy = dFdy(uv);
+    vec2 projected = (surface.local.xz * tiling.xy) * 0.14 + tiling.zw + 0.5;
+    vec2 projector = vec2(projected.x, 1 - projected.y);
+    vec2 topDx = dFdx(projector), topDy = dFdy(projector);
+#ifdef SHELL_VIEW
+    gl_FragDepth = gl_FragCoord.z;
+#endif
+#ifdef RELIEF_VIEW
+    if (!frame)
+        applyRelief(heights, surface.local, surface.normal, surface.world - cameraPosition,
+            surface.uv, tiling.xy, topProjection, uv, projector, depth);
+#endif
     const float frameGray = 128.0 / 255.0;
     const float neutralSlope = -1.0 / 255.0;
     vec3 frameNormal = vec3(neutralSlope, flipNormalGreen ? -neutralSlope : neutralSlope, 1);
@@ -294,9 +332,6 @@ void main()
     // Use the surface normal where the shipped shader has no finite emission direction.
     vec3 emissionDirection = n;
     if (topProjection) {
-        vec2 projected = (surface.local.xz * tiling.xy) * 0.14 + tiling.zw + 0.5;
-        vec2 projector = vec2(projected.x, 1 - projected.y);
-        vec2 topDx = dFdx(projector), topDy = dFdy(projector);
         float topBias = abs(surface.normal.y * 3) - 1.5;
         float topHeight = sampleMaterial(heights, projector, topDx, topDy).r + topBias;
         float blend = smoothstep(-0.11, 0.11, sampleMaterial(heights, uv, uvDx, uvDy).r - topHeight);

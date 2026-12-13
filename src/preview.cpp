@@ -4,6 +4,8 @@
 #include "gui_style.h"
 
 #include <QApplication>
+#include <QtConcurrentRun>
+#include <QFileInfo>
 #include <QKeyEvent>
 #include <QLoggingCategory>
 #include <QMouseEvent>
@@ -34,6 +36,31 @@ double displayRefreshRate(const QWidget &widget)
     return std::isfinite(refresh) && refresh >= 1 ? refresh : 60;
 }
 
+bool advanceOrbit(QVector2D &angle, QVector2D target, double elapsed)
+{
+    const auto remaining = target - angle;
+    const double distance = remaining.length();
+    if (distance == 0)
+        return false;
+
+    // ObjRotator.Update retains 95% per frame at the reference 60 Hz.
+    // For the last fraction of a degree, let the residual follow a cubic
+    // matching the incoming speed and reaching zero with zero velocity.
+    constexpr double finishAngle = 0.002; // radians
+    static const double decay = -60.0 * std::log(0.95);
+    double fraction = std::exp(-decay * elapsed);
+    if (distance * fraction < finishAngle) {
+        // Account for a tick that crosses the start of the final curve.
+        const double tailTime = elapsed - std::max(0.0, std::log(distance / finishAngle) / decay);
+        const double phase = std::cbrt(std::min(distance / finishAngle, 1.0));
+        const double left = std::max(0.0, phase - decay * tailTime / 3);
+        fraction = finishAngle * left * left * left / distance;
+    }
+    const auto next = angle + remaining * float(1.0 - fraction);
+    angle = next == angle || fraction == 0 ? target : next;
+    return angle != target;
+}
+
 QVector4D sampleTextureColor(const QImage &image, QVector2D uv)
 {
     const int width = image.width(), height = image.height();
@@ -55,11 +82,39 @@ QVector4D sampleTextureColor(const QImage &image, QVector2D uv)
 
 Preview::Preview(QWidget *parent) : QWidget(parent)
 {
+    coneDelay_.setSingleShot(true);
+    connect(&coneDelay_, &QTimer::timeout, this, &Preview::startCone);
+    connect(&coneWorker_, &QFutureWatcher<ConeMap>::finished, this, [this] {
+        const bool stale = *coneCancel_;
+        coneCancel_.reset();
+        if (stale) {
+            if (!coneDelay_.isActive())
+                startCone();
+            return;
+        }
+        cone_ = coneWorker_.result();
+        redraw();
+    });
     setFocusPolicy(Qt::StrongFocus);
     setToolTip("Right mouse button: rotate · Middle mouse button: move · Scroll: zoom");
     qApp->installEventFilter(this);
     motionTimer_.setTimerType(Qt::PreciseTimer);
-    connect(&motionTimer_, &QTimer::timeout, this, &Preview::advanceMotion);
+    connect(&motionTimer_, &QTimer::timeout, this, [this] {
+        // A stalled video driver must never freeze navigation.
+        if (waitingForRefresh_) {
+            waitingForRefresh_ = false;
+            videoSync_.kill();
+        }
+        advanceMotion();
+    });
+    connect(&videoSync_, &QProcess::readyReadStandardOutput, this, [this] {
+        videoSync_.readAllStandardOutput();
+        // Consume delayed signals together, never replay stale frames.
+        if (!waitingForRefresh_)
+            return;
+        motionTimer_.start();
+        advanceMotion();
+    });
 
     refineTimer_.setSingleShot(true);
     refineTimer_.setTimerType(Qt::PreciseTimer);
@@ -85,6 +140,13 @@ Preview::Preview(QWidget *parent) : QWidget(parent)
 
 Preview::~Preview()
 {
+    stopMotion();
+    if (videoSync_.state() != QProcess::NotRunning) {
+        videoSync_.closeWriteChannel();
+        if (!videoSync_.waitForFinished(100))
+            videoSync_.kill();
+    }
+    if (coneCancel_) *coneCancel_ = true;
     qApp->removeEventFilter(this);
     // Keep the widget alive until the last render can no longer post a result.
     cancelFrame();
@@ -98,8 +160,48 @@ void Preview::setFileBrowser(FileBrowser *browser)
     fileBrowser_ = browser;
 }
 
+void Preview::scheduleCone()
+{
+    const auto &height = material_[Map::Height];
+    const auto mode = view_ != View::Texture && !tilePreview_ && frame_.renderer != "Software (CPU)"
+        && needsCone(settings_.relief)
+        && settings_.strength > 0 && !height.isNull() ? settings_.relief : Relief::Off;
+    const auto key = mode == Relief::Off ? 0 : height.cacheKey();
+    if (mode == coneMode_ && key == coneHeight_) return;
+    coneMode_ = mode;
+    coneHeight_ = key;
+    if (coneCancel_) *coneCancel_ = true;
+    cone_ = {};
+    coneDelay_.stop();
+    if (needsCone(mode)) coneDelay_.start(180);
+}
+
+void Preview::startCone()
+{
+    if (coneCancel_ || !needsCone(coneMode_)) return;
+    coneCancel_ = std::make_shared<std::atomic_bool>(false);
+    coneWorker_.setFuture(QtConcurrent::run([height = material_[Map::Height], mode = coneMode_, cancel = coneCancel_] {
+        return generateCone(height, mode, cancel.get());
+    }));
+}
+
+QString Preview::reliefStatus() const
+{
+    if (settings_.relief == Relief::Off) return "Parallax off";
+    if (material_[Map::Height].isNull()) return "Off — add a height map";
+    if (tilePreview_) return "Off — apply live tiling first";
+    if (frame_.renderer == "Software (CPU)") return "Off — requires OpenGL";
+    if (settings_.strength <= 0)
+        return needsCone(settings_.relief) ? "Cone required — strength is zero" : "Strength is zero";
+    if (!needsCone(settings_.relief)) return "Relief adds to displacement";
+    if (!cone_.error.isEmpty()) return "Off — " + cone_.error;
+    if (cone_.image.isNull()) return "Generating cone — relief off";
+    return cone_.cached ? "Cone ready (cached)" : QString("Cone ready (%1 ms)").arg(cone_.milliseconds);
+}
+
 void Preview::redraw()
 {
+    scheduleCone();
     if (sliderDown_) {
         adjustingSlider_ = true;
         if (rendering_ && !renderingInteractive_)
@@ -109,7 +211,7 @@ void Preview::redraw()
     redrawFrame();
 }
 
-void Preview::redrawFrame()
+void Preview::redrawFrame(bool submitNow)
 {
     refineTimer_.stop();
     refineClock_.invalidate();
@@ -117,7 +219,9 @@ void Preview::redrawFrame()
     dirty_ = true;
     // When a render is in flight, present() will schedule the pending redraw.
     // Repainting now would only rescale and blit the previous frame again.
-    if (!rendering_)
+    if (submitNow)
+        startFrame();
+    else if (!rendering_)
         update();
 }
 
@@ -343,9 +447,17 @@ void Preview::afterFramePresented(std::function<void()> callback)
         framePresented_ = std::move(callback);
 }
 
+void Preview::restoreNavigation(const PreviewMotion &motion, int environment)
+{
+    stopMotion();
+    motion_ = targetMotion_ = motion;
+    environmentIndex_ = environment;
+    redraw();
+}
+
 void Preview::resetView()
 {
-    motionTimer_.stop();
+    stopMotion();
     motion_ = {};
     targetMotion_ = {};
     if (dragButtons_)
@@ -361,26 +473,41 @@ void Preview::resetModelRotation()
     redraw();
 }
 
+void Preview::stopMotion()
+{
+    motionTimer_.stop();
+    if (std::exchange(waitingForRefresh_, false) && videoSync_.state() == QProcess::Running)
+        videoSync_.write("0", 1);
+}
+
 void Preview::moveTowardInput()
 {
     if (!motionTimer_.isActive()) {
         motionClock_.start();
-        motionTimer_.start(std::max(1, qRound(1000 / displayRefreshRate(*this))));
+        lastMotionTime_ = 0;
+        const int period = std::max(1, qRound(1000 / displayRefreshRate(*this)));
+        waitingForRefresh_ = frame_.hardwareAccelerated && videoSync_.state() == QProcess::Running &&
+            videoSync_.write("1", 1) == 1;
+        motionTimer_.start(waitingForRefresh_ ? std::max(100, 4 * period) : period);
     }
 }
 
 void Preview::advanceMotion()
 {
-    // End the reduced-resolution preview sooner after releasing the buttons.
+    // Present the completed orbit image on the display tick while the
+    // render thread starts the next pose. GPU completion times can vary.
+    if (std::exchange(orbitFrameReady_, false))
+        update();
     const double refresh = displayRefreshRate(*this);
-    const double elapsed = std::min(motionClock_.nsecsElapsed() * 1e-9, 0.1);
-    motionClock_.restart();
+    const double now = motionClock_.nsecsElapsed() * 1e-9;
+    const double elapsed = std::min(now - lastMotionTime_, 0.1);
+    lastMotionTime_ = now;
     const float frames = elapsed * refresh;
     const bool ease = dragButtons_ || frame_.hardwareAccelerated;
     const float step = 1 - std::pow(ease ? 0.95f : 0.75f, frames);
-    const auto approach = [step](auto &value, const auto &target) {
+    const auto approach = [](auto &value, const auto &target, float amount) {
         const auto difference = target - value;
-        const auto next = value + difference * step;
+        const auto next = value + difference * amount;
         constexpr float settleDistance = 0.0001f;
         if (difference.lengthSquared() <= settleDistance * settleDistance || next == value) {
             value = target;
@@ -390,13 +517,18 @@ void Preview::advanceMotion()
         return true;
     };
     const auto previous = motion_;
-    const bool camera = approach(motion_.cameraOffset, targetMotion_.cameraOffset);
-    const bool model = approach(motion_.model, targetMotion_.model);
-    const bool light = approach(motion_.light, targetMotion_.light);
+    const bool camera = approach(motion_.cameraOffset, targetMotion_.cameraOffset, step);
+    // Quantize orbit time to display frames. Millisecond timer jitter must
+    // not accelerate and decelerate the plane on successive refreshes.
+    const double orbitTime = frame_.hardwareAccelerated ? 1.0 / refresh : elapsed;
+    const bool model = advanceOrbit(motion_.model, targetMotion_.model, orbitTime);
+    const bool light = approach(motion_.light, targetMotion_.light, step);
     if (!dragButtons_ && !camera && !model && !light) {
-        motionTimer_.stop();
-    } else {
-        const int interval = std::max(1, qRound(1000 / refresh));
+        stopMotion();
+    } else if (!waitingForRefresh_) {
+        // Anchor ticks to the display period. Repeated 17 ms waits drift at 60 Hz.
+        const double nextTick = std::floor(now * refresh + 0.5) + 1;
+        const int interval = std::max(1, qRound((nextTick / refresh - now) * 1000));
         if (interval != motionTimer_.interval())
             motionTimer_.setInterval(interval);
     }
@@ -406,7 +538,8 @@ void Preview::advanceMotion()
         const bool finalPose = !moving() && !adjustingSlider_;
         if (rendering_ && (!renderingInteractive_ || finalPose))
             cancelFrame();
-        redrawFrame();
+        // Submit directly so we only repaint when a new frame is available.
+        redrawFrame(true);
     }
 }
 
@@ -434,14 +567,15 @@ void Preview::startFrame()
         exposureSteps = std::max<qint64>(1, tick - refineTick_);
         refineTick_ += exposureSteps;
     }
-    const PreviewRequest request{pixelViewport(), showPickSource ? View::Texture : view_, motion_, settings_, postSettings_,
+    PreviewRequest request{pixelViewport(), showPickSource ? View::Texture : view_, motion_, settings_, postSettings_,
         material_, showPickSource ? picking_ : texture_, showPickSource ? QImage() : comparison_,
         showPickSource ? nullptr : previewField_, edgeLevels_, occlusionLevels_, diffuseLevels_, propertyLevels_,
         showPickSource ? std::nullopt : alignment_,
         reveal_, environmentIndex_,
         moving() || adjustingSlider_, renderRevision_, sceneRevision_, materialRevision_, viewRevision_,
         referenceSize_, fallbackSmoothness_, textureMipmaps_ && !showPickSource, surfaceProjection_, heightLevels_, normalLevels_,
-        newView, exposureSteps, false, tilePreview_, showPickSource ? std::nullopt : normalComparison_};
+        newView, exposureSteps, false, tilePreview_, showPickSource ? std::nullopt : normalComparison_, cone_.image};
+    if (tilePreview_) request.settings.relief = Relief::Off;
     const bool newMaterial = request.materialRevision != submittedMaterialRevision_;
     submittedMaterialRevision_ = request.materialRevision;
     dirty_ = false;
@@ -477,6 +611,13 @@ void Preview::present(PreviewFrame frame, QSize viewport, quint64 revision, quin
         displayedViewRevision_ = viewRevision;
         tilePreviewSupported_ = frame.canPreviewTiles;
         frame_ = std::move(frame);
+        if (!syncStarted_ && frame_.hardwareAccelerated && QGuiApplication::platformName() == "xcb") {
+            syncStarted_ = true;
+            const auto helper = QCoreApplication::applicationDirPath() + "/materialize-video-sync";
+            if (QFileInfo(helper).isExecutable())
+                videoSync_.start(helper, QStringList{});
+        }
+        scheduleCone();
         tilePaintTiming_ = tileTiming;
         if (frame_.provisional) {
             dirty_ = true;
@@ -495,7 +636,10 @@ void Preview::present(PreviewFrame frame, QSize viewport, quint64 revision, quin
         } else {
             refineClock_.invalidate();
         }
-        update();
+        orbitFrameReady_ = frame_.hardwareAccelerated && renderingInteractive_ &&
+            motionTimer_.isActive() && orbiting() && !dirty_ && !pendingPick_ && !framePresented_;
+        if (!orbitFrameReady_)
+            update();
         if (const auto presented = std::exchange(framePresented_, {}))
             presented();
         if (pendingPick_ && frame_.pick) {
@@ -668,6 +812,7 @@ void Preview::interruptEditorDrag()
 
 void Preview::paintEvent(QPaintEvent *)
 {
+    orbitFrameReady_ = false;
     startFrame();
     QPainter painter(this);
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -799,6 +944,8 @@ bool Preview::navigationEvent(QWidget *target, QEvent *event)
         if (target == this)
             setFocus();
         dragButtons_ |= button;
+        if (button == Qt::RightButton && !orbiting())
+            update(); // Populate the control panel caches before the first moving frame.
         moveTowardInput();
         return true;
     }
@@ -823,7 +970,10 @@ bool Preview::navigationEvent(QWidget *target, QEvent *event)
             dragSource_.clear();
         if (rendering_ && renderingInteractive_ && !moving() && !adjustingSlider_)
             cancelFrame();
-        redrawFrame();
+        // During the glide the next tick already schedules a new pose.
+        // Rendering the release itself would repeat the preceding angle.
+        if (!orbiting())
+            redrawFrame();
         if (button == Qt::RightButton) {
             const auto menu = std::exchange(deferredMenu_, {});
             if (menu && menu->target && !rightDragged_) {
@@ -942,6 +1092,14 @@ void Preview::updateDragPosition(QPointF position)
     if (dragButtons_.testFlag(Qt::RightButton)) {
         rightDragged_ = true;
         rotate(targetMotion_.model, 0);
+        // Keep float precision after repeated turns. Shift both endpoints
+        // together so a fast spin still travels through every requested turn.
+        const float yaw = motion_.model.x();
+        if (std::abs(yaw) > 2 * pi) {
+            const float turns = yaw - std::remainder(yaw, 2 * pi);
+            motion_.model.setX(yaw - turns);
+            targetMotion_.model.setX(targetMotion_.model.x() - turns);
+        }
     }
     if (dragButtons_.testFlag(Qt::MiddleButton)) {
         if (lightHeld_)

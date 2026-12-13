@@ -501,10 +501,14 @@ bool PreviewScene::hasLiveAlignment() const
 
 struct PreviewGl::State {
     EglContext context;
+    GLuint reliefProgram = 0, shellProgram = 0;
+    UploadedMap cone;
     GLuint materialProgram = 0, plainMapProgram = 0, mapEditorProgram = 0;
     std::optional<GLuint> defaultPropertiesProgram;
     GLuint backgroundProgram = 0, lightMarkerProgram = 0, backgroundFilter = 0, backgroundFallback = 0;
     GLuint frameBuffer = 0, colorBuffer = 0, depthBuffer = 0;
+    GLuint hdrFramebuffer = 0, hdrSamples = 0, hdrDepth = 0, hdrResolve = 0, resolveArray = 0;
+    bool hdrSamplesFailed = false;
     GLuint probe = 0, filteredBackground = 0;
     bool backgroundFilterFailed = false;
     std::array<UploadedMap, DiffuseAverage + 1> maps;
@@ -523,7 +527,7 @@ struct PreviewGl::State {
     bool postReady = false;
     bool postFailed = false;
     bool directDisplayFailed = false;
-    QSize size, singleSampleSize, maximumViewportSize;
+    QSize size, hdrSize, maximumViewportSize;
     MultisampleTarget multisampleTarget;
     PreviewEnvironment uploadedEnvironment;
     bool previewBandsUploaded = false;
@@ -555,6 +559,7 @@ struct PreviewGl::State {
         };
         for (int i = 0; i < int(names.size()); ++i)
             surface.set(names[i], i);
+        surface.set("coneMap", PreviewMap);
         surface.set("appliedNormals", AppliedNormal);
         const bool nativeAnisotropy = maps[PreviewMap].anisotropy >= textureAnisotropy;
         surface.set("manualAnisotropy", nativeAnisotropy ? 0.0f : float(textureAnisotropy));
@@ -647,16 +652,72 @@ struct PreviewGl::State {
         backgroundFilterFailed = true;
     }
 
-    void resizeSingleSample()
+    void releaseHdrSamples()
     {
-        if (singleSampleSize == size)
+        glDeleteFramebuffers(1, &hdrFramebuffer);
+        glDeleteTextures(1, &hdrSamples);
+        glDeleteRenderbuffers(1, &hdrDepth);
+        hdrFramebuffer = hdrSamples = hdrDepth = 0;
+    }
+
+    void prepareHdrSamples()
+    {
+        if (hdrSamplesFailed)
+            return;
+        try {
+            static_assert(previewSpatialSamples == 4);
+            if (!hdrResolve) {
+                hdrResolve = compileProgram({{GL_VERTEX_SHADER, "fullscreen.vert"},
+                    {GL_FRAGMENT_SHADER, "resolve_hdr.frag"}});
+                glGenVertexArrays(1, &resolveArray);
+            }
+            if (!hdrFramebuffer) {
+                glGenFramebuffers(1, &hdrFramebuffer);
+                glGenTextures(1, &hdrSamples);
+                glGenRenderbuffers(1, &hdrDepth);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, hdrFramebuffer);
+            glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, hdrSamples);
+            glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, previewSpatialSamples,
+                GL_RGBA32F, size.width(), size.height(), GL_TRUE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, hdrSamples, 0);
+            glBindRenderbuffer(GL_RENDERBUFFER, hdrDepth);
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, previewSpatialSamples,
+                GL_DEPTH_COMPONENT24, size.width(), size.height());
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, hdrDepth);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || glGetError() != GL_NO_ERROR)
+                throw Error("Four-sample HDR framebuffer unavailable.");
+        } catch (const Error &error) {
+            qCWarning(viewportLog) << "Using single-sample HDR." << error.what();
+            releaseHdrSamples();
+            hdrSamplesFailed = true;
+            // The failed attachments can leave more than one error flag.
+            for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
+        }
+    }
+
+    void resolveHdr()
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, frameBuffer);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glUseProgram(hdrResolve);
+        glBindVertexArray(resolveArray);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, hdrSamples);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    void resizeHdrTargets()
+    {
+        if (hdrSize == size)
             return;
         if (!frameBuffer) {
             glGenFramebuffers(1, &frameBuffer);
             glGenTextures(1, &colorBuffer);
-            glGenRenderbuffers(1, &depthBuffer);
         }
-        singleSampleSize = size;
+        hdrSize = size;
+        prepareHdrSamples();
         glBindFramebuffer(GL_FRAMEBUFFER, frameBuffer);
         glBindTexture(GL_TEXTURE_2D, colorBuffer);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -665,24 +726,31 @@ struct PreviewGl::State {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, size.width(), size.height(), 0, GL_RGBA, GL_FLOAT, nullptr);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorBuffer, 0);
-        glBindRenderbuffer(GL_RENDERBUFFER, depthBuffer);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, size.width(), size.height());
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthBuffer);
+        // Resolving only writes color. Depth storage is needed here solely
+        // when this framebuffer is also the single-sample fallback target.
+        if (!hdrFramebuffer) {
+            if (!depthBuffer)
+                glGenRenderbuffers(1, &depthBuffer);
+            glBindRenderbuffer(GL_RENDERBUFFER, depthBuffer);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, size.width(), size.height());
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthBuffer);
+        }
         glDrawBuffer(GL_COLOR_ATTACHMENT0);
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
             throw Error("The OpenGL preview framebuffer is incomplete.");
     }
 
-    void releaseSingleSample()
+    void releaseHdrTargets()
     {
         if (!frameBuffer)
             return;
+        releaseHdrSamples();
         postGl.releaseFrameTargets();
         glDeleteFramebuffers(1, &frameBuffer);
         glDeleteTextures(1, &colorBuffer);
         glDeleteRenderbuffers(1, &depthBuffer);
         frameBuffer = colorBuffer = depthBuffer = 0;
-        singleSampleSize = {};
+        hdrSize = {};
     }
 
     void uploadMaps(const PreviewScene &scene, const std::atomic_bool *cancel)
@@ -854,7 +922,13 @@ struct PreviewGl::State {
         uniforms.set("displacementOffset", pose.projection.displacementOffset);
         const float tessellationScale = tessellate ? scene.viewport.height() / displacementEdgePixels : 0;
         uniforms.set("tessellationScale", tessellationScale);
-        uniforms.set("displacementBound", std::abs(displacement) * std::max({pose.scale.x(), pose.scale.y(), pose.scale.z()}));
+        const auto &s = scene.settings;
+        const float strength = isFrame ? 0 : 0.5f * s.strength / std::max(1.0f, s.tilingX);
+        const float shell = s.relief == Relief::Shell && !scene.material[Map::Height].isNull()
+            && scene.view != View::Texture ? strength : 0;
+        uniforms.set("shellDepth", shell);
+        uniforms.set("reliefDepth", strength);
+        uniforms.set("displacementBound", (std::abs(displacement) + shell) * std::max({pose.scale.x(), pose.scale.y(), pose.scale.z()}));
         glBindVertexArray(mesh.array);
         if (context.isSoftware() && tessellate) {
             // Mesa's software tessellation path uses 16-bit indices for each draw's output.
@@ -934,11 +1008,11 @@ struct PreviewGl::State {
         size = scene.viewport;
         // Only one sampling mode is active at a time. Release its old targets before allocating the new ones.
         if (multisample) {
-            releaseSingleSample();
+            releaseHdrTargets();
             multisampleTarget.resize(size);
         } else {
             multisampleTarget.release();
-            resizeSingleSample();
+            resizeHdrTargets();
         }
         uploadMaps(scene, cancel);
         if (previewCancelled(cancel))
@@ -950,7 +1024,8 @@ struct PreviewGl::State {
         const Vec illumination = scene.lightColor * settings.intensity;
         glEnable(GL_DEPTH_TEST);
 
-        glBindFramebuffer(GL_FRAMEBUFFER, multisample ? multisampleTarget.framebuffer : frameBuffer);
+        const GLuint hdrTarget = hdrFramebuffer ? hdrFramebuffer : frameBuffer;
+        glBindFramebuffer(GL_FRAMEBUFFER, multisample ? multisampleTarget.framebuffer : hdrTarget);
         glDrawBuffer(GL_COLOR_ATTACHMENT0);
         glViewport(0, 0, size.width(), size.height());
         glEnable(GL_CULL_FACE);
@@ -973,7 +1048,19 @@ struct PreviewGl::State {
             mapEditorProgram = createSurfaceProgram("#define MAP_EDITOR_VIEW", "map_tools.glsl");
         if (mapView && !mapEditor && !plainMapProgram)
             plainMapProgram = createSurfaceProgram(nullptr);
-        const bool defaultProperties = !mapView && maps[Metal].key == 0 && maps[Gloss].key == 0 &&
+        const auto mode = settings.relief;
+        const bool relief = !mapView && mode != Relief::Off && settings.strength > 0 &&
+            !scene.material[Map::Height].isNull() && (!needsCone(mode) || !scene.cone.isNull());
+        if (relief && needsCone(mode))
+            cone.bind(PreviewMap, scene.cone, {});
+        else if (!needsCone(mode))
+            cone.release();
+        auto &variant = mode == Relief::Shell ? shellProgram : reliefProgram;
+        if (relief && !variant)
+            variant = createSurfaceProgram(mode == Relief::Shell ?
+                "#define MATERIAL_VIEW\n#define RELIEF_VIEW\n#define SHELL_VIEW" :
+                "#define MATERIAL_VIEW\n#define RELIEF_VIEW", "relief.glsl");
+        const bool defaultProperties = !relief && !mapView && maps[Metal].key == 0 && maps[Gloss].key == 0 &&
             maps[Occlusion].key == 0 && maps[Edge].key == 0;
         if (defaultProperties && !defaultPropertiesProgram) {
             try {
@@ -984,11 +1071,18 @@ struct PreviewGl::State {
             }
         }
         const GLuint defaults = defaultProperties ? defaultPropertiesProgram.value_or(0) : 0;
-        if (!mapView && !defaults && !materialProgram)
+        if (!relief && !mapView && !defaults && !materialProgram)
             materialProgram = createSurfaceProgram("#define MATERIAL_VIEW");
-        const GLuint material = defaults ? defaults : materialProgram;
+        const GLuint material = relief ? variant : defaults ? defaults : materialProgram;
         const GLuint program = mapEditor ? mapEditorProgram : mapView ? plainMapProgram : material;
         const Uniforms uniforms(program);
+        if (relief) {
+            uniforms.set("reliefMode", int(mode));
+            uniforms.set("reliefSamples", qRound(settings.samples));
+            uniforms.set("refineSteps", qRound(settings.refinement));
+            uniforms.set("adaptive", settings.adaptive >= 0.5f ? 1 : 0);
+            uniforms.set("shape", int(scene.view));
+        }
         if (defaults)
             uniforms.set("propertyDefaults", maps[Metal].defaultColor.x(), maps[Gloss].defaultColor.x(),
                 maps[Occlusion].defaultColor.x(), maps[Edge].defaultColor.x());
@@ -1016,6 +1110,8 @@ struct PreviewGl::State {
         drawScene(scene, uniforms, cancel);
         if (!previewCancelled(cancel))
             drawBackground(scene, inverse, clipScale, clipOffset);
+        if (!multisample && hdrFramebuffer && !previewCancelled(cancel))
+            resolveHdr();
     }
 
     static void setMapEditorUniforms(GLuint program, const Uniforms &uniforms, const PreviewScene &scene)

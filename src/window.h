@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 
+class QDir;
 class QAction;
 class QButtonGroup;
 class QCheckBox;
@@ -32,6 +33,7 @@ public:
     Window();
     ~Window() override;
     void playWelcome();
+    void restoreSession(const QDir &session);
     void openPath(const QString &path);
 
 protected:
@@ -148,6 +150,7 @@ private:
     void recordRevision(Material material);
     void commit(Material material, std::optional<WorkResult> preview = {});
     void clearProject();
+    void restart();
     void openProject();
     void importMap(Map map);
     void loadMap(Map map, const QString &path);
@@ -218,6 +221,7 @@ private:
     Preferences preferences_;
     QJsonObject channelSettings_;
     QString extension_;
+    bool exportCone_ = false;
     QString lastClipboardCommand_;
     quint64 clipboardRevision_ = 0;
     bool clipboardCommandsPending_ = false;
@@ -289,6 +293,8 @@ private:
     QPushButton *settings_ = nullptr;
     QPushButton *controls_ = nullptr;
     QPushButton *fullScreen_ = nullptr;
+    QString executablePath_;
+    QPushButton *restart_ = nullptr;
     QPushButton *quit_ = nullptr;
     QPushButton *suggestion_ = nullptr;
     std::array<QPushButton *, 3> channelButtons_{};

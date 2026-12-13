@@ -44,8 +44,8 @@ Material readProject(const QString &path, bool legacyDirectX = true, QStringList
 void writeProject(const Material &material, const QString &path, const QString &legacyFormat = "png",
     ProjectFormat format = ProjectFormat::Unknown);
 QStringList projectPaths(const Material &material, const QString &path, const QString &legacyFormat);
-QStringList exportPaths(const Material &material, const QString &stem, const QString &extension);
-void exportMaps(const Material &material, const QString &stem, const QString &extension);
+QStringList exportPaths(const Material &material, const QString &stem, const QString &extension, bool includeCone = false);
+void exportMaps(const Material &material, const QString &stem, const QString &extension, bool includeCone = false);
 void runCommands(Material &material, const QByteArray &xml, const QString &directory, CommandState *state = nullptr,
     const CommandMapOpened &mapOpened = {});
 void runClipboardCommands(Material &material, const QString &xml, const QString &directory, CommandState &state,

@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Periodic sliding square maxima. Each dispatch doubles the block width,
+// without decimation, so odd dimensions and seam-crossing blocks work too.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D heights;
+layout(binding = 1) uniform sampler2D blocks;
+layout(rgba16, binding = 0) writeonly uniform image2D nextBlocks;
+layout(r32f, binding = 1) uniform image2D bounds;
+layout(r32f, binding = 2) writeonly uniform image2D result;
+uniform int span;
+uniform bool relaxed;
+
+ivec2 wrapPoint(ivec2 p)
+{
+    ivec2 size = textureSize(heights, 0);
+    // The farthest probe is at most two spans away. Avoid signed
+    // negative remainder and large size*size intermediates.
+    int radius = max(1, 2*span);
+    return (p + ((radius+size-1)/size)*size) % size;
+}
+
+float heightAt(ivec2 p) { return texelFetch(heights, wrapPoint(p), 0).r; }
+vec4 blockAt(ivec2 p) { return texelFetch(blocks, wrapPoint(p), 0); }
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(heights, 0);
+    if (any(greaterThanEqual(p, size))) return;
+    float h = heightAt(p);
+    if (span == 0) {
+        vec4 candidates = vec4(h);
+        // Relaxed construction: a monotonically rising outward cell
+        // cannot contribute an exit crossing (Ban et al., algorithm 2).
+        if (relaxed) for (int i = 0; i < 4; ++i) {
+            ivec2 d = 2*ivec2(i&1,i>>1)-1;
+            float x = heightAt(p+ivec2(d.x, 0)), y = heightAt(p+ivec2(0, d.y));
+            float z = heightAt(p+d);
+            if (h <= x && h <= y && max(x, y) <= z) candidates[i] = 0;
+        }
+        imageStore(nextBlocks, p, candidates);
+        return;
+    }
+    if (span < 0) {
+        float r = imageLoad(bounds, p).r;
+        if (!relaxed)
+            for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+                r = min(r, imageLoad(bounds, wrapPoint(p+ivec2(x, y))).r);
+        imageStore(result, p, vec4(floor(r*65535.0)/65535.0));
+        return;
+    }
+
+    vec4 expanded = max(max(blockAt(p), blockAt(p+ivec2(span, 0))),
+                        max(blockAt(p+ivec2(0, span)), blockAt(p+ivec2(span))));
+    imageStore(nextBlocks, p, expanded);
+    float r = span == 1 ? 1.0 : imageLoad(bounds, p).r;
+    // Bound each ring with the nearest possible distance and highest
+    // candidate in each block. Underestimation only shortens the step.
+    for (int y = -2; y < 2; ++y) for (int x = -2; x < 2; ++x) {
+        if (span > 1 && x >= -1 && x <= 0 && y >= -1 && y <= 0) continue;
+        ivec2 start = ivec2(x, y)*span;
+        ivec2 nearest = max(start, -start-span+1);
+        if (all(equal(nearest, ivec2(0)))) continue;
+        float distanceUV = length(vec2(nearest)/vec2(size));
+        if (distanceUV >= r*(1-h)) continue;
+        int quadrant = (x >= 0 ? 1 : 0)+(y >= 0 ? 2 : 0);
+        float rise = blockAt(p+start)[quadrant]-h;
+        if (rise > 0) r = min(r, distanceUV/rise);
+    }
+    imageStore(bounds, p, vec4(r));
+}

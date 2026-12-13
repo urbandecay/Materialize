@@ -16,7 +16,10 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDataStream>
 #include <QDir>
+#include <QProcess>
+#include <QTemporaryDir>
 #include <QDoubleSpinBox>
 #include <QDoubleValidator>
 #include <QDragEnterEvent>
@@ -25,6 +28,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGraphicsEffect>
 #include <QHBoxLayout>
 #include <QImageWriter>
 #include <QLabel>
@@ -80,6 +84,37 @@ constexpr QSize playerWindowSize(1600, 1000);
 constexpr QSize minimumWindowSize(800, 550);
 // The scrollbar fits in the right gutter beside 280 pixels of fixed controls.
 constexpr QMargins fixedPanelMargins(10, 5, 1, 9);
+
+// Reuse the transparent panels across orbit frames. Drop the snapshot on
+// panel updates, pointer interaction or the first settled pose.
+class PanelCache final : public QGraphicsEffect {
+public:
+    PanelCache(QWidget *panel, Preview *preview) : panel_(panel), preview_(preview) {}
+
+private:
+    void sourceChanged(ChangeFlags flags) override
+    {
+        snapshot_ = {};
+        QGraphicsEffect::sourceChanged(flags);
+    }
+
+    void draw(QPainter *painter) override
+    {
+        if (!preview_->cacheOrbitPanels() || panel_->underMouse()) {
+            snapshot_ = {};
+            drawSource(painter);
+            return;
+        }
+        if (snapshot_.isNull())
+            snapshot_ = sourcePixmap(Qt::LogicalCoordinates, &offset_, NoPad);
+        painter->drawPixmap(offset_, snapshot_);
+    }
+
+    QWidget *panel_;
+    Preview *preview_;
+    QPixmap snapshot_;
+    QPoint offset_;
+};
 
 class MapClipboardData final : public QMimeData {
 public:
@@ -693,6 +728,7 @@ Window::Window()
     preview_->setPostProcess(postSettings_);
 
     header_ = new QScrollArea(workspace);
+    header_->setGraphicsEffect(new PanelCache(header_, preview_));
     header_->setObjectName("mapStrip");
     header_->setFrameShape(QFrame::NoFrame);
     header_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -712,6 +748,7 @@ Window::Window()
     });
 
     viewButtons_ = new QWidget(workspace);
+    viewButtons_->setGraphicsEffect(new PanelCache(viewButtons_, preview_));
     int left = 0;
     const auto viewButton = [&](const QString &label, int width, auto action) {
         auto *control = placeButton(viewButtons_, label, {left, 0, width, 40});
@@ -759,6 +796,7 @@ Window::Window()
     clearConfirmation_->hide();
 
     panel_ = new MaterialPanel(workspace);
+    panel_->setGraphicsEffect(new PanelCache(panel_, preview_));
     panel_->setObjectName("toolPanel");
     auto *panelLayout = new QVBoxLayout(panel_);
     panelLayout->setContentsMargins(panelMargins);
@@ -865,6 +903,11 @@ Window::Window()
         setWindowState(windowState() ^ Qt::WindowFullScreen);
         show();
     });
+    // Resolve the live path before a rebuild replaces the running executable.
+    executablePath_ = QCoreApplication::applicationFilePath();
+    restart_ = placeButton(workspace, "Restart", {0, 0, 75, 30});
+    restart_->setToolTip("Restart with this project and view. Unsaved changes stay unsaved. Undo history resets.");
+    connect(restart_, &QPushButton::clicked, this, &Window::restart);
     quit_ = placeButton(workspace, "Quit", {0, 0, 70, 30});
     connect(quit_, &QPushButton::clicked, this, &Window::close);
     message_ = new QLabel(workspace);
@@ -1352,11 +1395,12 @@ void Window::layoutScene()
     }
     suggestionPanel_->setVisible(suggestionOpen_);
     const int bottom = area.height() - 40;
-    controls_->move(area.width() - 370, bottom);
-    settings_->move(area.width() - 280, bottom);
+    controls_->move(area.width() - 455, bottom);
+    settings_->move(area.width() - 365, bottom);
     controlsPanel_->move(area.width() - 480, area.height() - 370);
     preferencesPanel_->move(area.width() - 300, area.height() - 320);
-    fullScreen_->move(area.width() - 190, bottom);
+    fullScreen_->move(area.width() - 275, bottom);
+    restart_->move(area.width() - 165, bottom);
     quit_->move(area.width() - 80, bottom);
     message_->move(20, bottom);
     header_->setVisible(!guiHidden_);
@@ -1589,7 +1633,6 @@ void Window::showFullMaterial()
     panel_->layout()->setContentsMargins(fixedPanelMargins);
     auto *content = new QWidget;
     content->setObjectName("parameters");
-    content->setFixedSize(parameterWidth, 550 - panelContentTop);
     int y = 30 - panelContentTop;
     const auto control = [&](const QString &label, float PreviewSettings::*member, double min, double max,
                              int spacing = 40) {
@@ -1602,20 +1645,93 @@ void Window::showFullMaterial()
     };
     control("Metallic Multiplier", &PreviewSettings::metallic, 0, 2);
     control("Smoothness Multiplier", &PreviewSettings::smoothness, 0, 2);
-    control("Paralax Displacement", &PreviewSettings::parallax, 0, 2);
+    control("Displacement", &PreviewSettings::parallax, 0, 2);
+    auto *algorithm = new QComboBox(content);
+    algorithm->setAccessibleName("Parallax Algorithm");
+    algorithm->addItems({"Off / Normal Mapping Only", "Basic Parallax", "Steep Parallax",
+        "Parallax Occlusion (POM)", "Contact Refinement (CRPM)", "Relief Mapping",
+        "Relaxed Cone Step (RCSM)", "Robust Cone Step (2024)", "Silhouette Parallax (SPOM)"});
+    const auto &settings = revision_.material.preview;
+    algorithm->setCurrentIndex(int(settings.relief));
+    const auto strength = placePanelSlider(content, y, "Parallax (0–1)", 0, 1, settings.strength,
+        [this, algorithm](double value) {
+            auto &s = revision_.material.preview;
+            const bool enable = s.strength == 0 && value > 0 && s.relief == Relief::Off;
+            s.strength = value;
+            if (enable)
+                algorithm->setCurrentIndex(int(Relief::Pom));
+            else
+                updateRenderSettings();
+        });
+    strength.slider->setToolTip("Adds fine relief to Displacement. Set Displacement to zero to compare techniques.");
+    y += 40;
+    (new QLabel("Parallax Algorithm", content))->setGeometry(0, y, parameterWidth, 20);
+    algorithm->setGeometry(0, y + 20, parameterWidth, 26);
+    y += 50;
+    auto *status = new QLabel(content);
+    status->setGeometry(0, y, parameterWidth, 22);
+    status->setText(preview_->reliefStatus());
+    auto *timer = new QTimer(status);
+    connect(timer, &QTimer::timeout, status, [this, status] {
+        const auto text = preview_->reliefStatus();
+        status->setToolTip(text);
+        status->setText(status->fontMetrics().elidedText(text, Qt::ElideRight, parameterWidth));
+    });
+    timer->start(200);
+    y += 24;
+    const auto quality = [&](const QString &name, int minimum, int maximum, float PreviewSettings::*member) {
+        auto input = placePanelSlider(content, y, name, minimum, maximum, settings.*member,
+            [this, member](double value) {
+                revision_.material.preview.*member = value;
+                updateRenderSettings();
+            }, 1);
+        y += 40;
+        return input;
+    };
+    const auto samples = quality("Maximum samples", 8, 128, &PreviewSettings::samples);
+    const auto refine = quality("Refinement steps", 1, 16, &PreviewSettings::refinement);
+    auto *adaptive = new MaterialCheckBox("Adaptive samples", content);
+    adaptive->setChecked(settings.adaptive >= 0.5f);
+    adaptive->setGeometry(0, y, parameterWidth, 22);
+    connect(adaptive, &QCheckBox::toggled, this, [this](bool enabled) {
+        revision_.material.preview.adaptive = enabled;
+        updateRenderSettings();
+    });
+    auto *exportMap = new MaterialCheckBox("Include cone in Export All Maps", content);
+    exportMap->setGeometry(0, y + 24, parameterWidth, 22);
+    y += 52;
+    connect(exportMap, &QCheckBox::toggled, this, [this](bool enabled) { exportCone_ = enabled; });
+    const auto refresh = [this, samples, refine, adaptive, exportMap](Relief mode) {
+        const bool march = mode != Relief::Off && mode != Relief::Basic;
+        samples.slider->setEnabled(march);
+        samples.number->setEnabled(march);
+        adaptive->setEnabled(march);
+        const bool refineHit = mode == Relief::Contact || mode == Relief::Binary ||
+            needsCone(mode) || mode == Relief::Shell;
+        refine.slider->setEnabled(refineHit);
+        refine.number->setEnabled(refineHit);
+        exportMap->setEnabled(needsCone(mode) && !revision_.material[Map::Height].isNull());
+        exportMap->setChecked(exportMap->isEnabled() && exportCone_);
+    };
+    refresh(settings.relief);
+    connect(algorithm, &QComboBox::currentIndexChanged, this, [this, refresh](int value) {
+        revision_.material.preview.relief = Relief(value);
+        refresh(Relief(value));
+        updateRenderSettings();
+    });
     control("Edge Amount", &PreviewSettings::edge, 0, 2);
     control("Ambient Occlusion Power", &PreviewSettings::occlusion, 0, 2);
     auto *lighting = new QWidget(content);
     lighting->setGeometry(0, y, parameterWidth, 160);
     (new QLabel("Light Color", lighting))->setGeometry(0, 0, 130, 20);
-    auto *swatch = new QWidget(lighting);
+    // An opaque auto-filled child splits each plane repaint around the swatch.
+    auto *swatch = new QLabel(lighting);
     swatch->setGeometry(170, 25, 100, 100);
-    swatch->setAutoFillBackground(true);
     const auto updateSwatch = [this, swatch] {
         const auto &values = revision_.material.preview;
-        QPalette palette = swatch->palette();
-        palette.setColor(QPalette::Window, QColor::fromRgbF(values.lightR, values.lightG, values.lightB));
-        swatch->setPalette(palette);
+        QPixmap color(swatch->size());
+        color.fill(QColor::fromRgbF(values.lightR, values.lightG, values.lightB));
+        swatch->setPixmap(color);
     };
     updateSwatch();
     const auto lightSlider = [&](const QString &label, float PreviewSettings::*member, int x, float maximum,
@@ -1646,8 +1762,9 @@ void Window::showFullMaterial()
     control("Texture Offset X", &PreviewSettings::offsetX, -1, 1, 30);
     control("Texture Offset Y", &PreviewSettings::offsetY, -1, 1, 50);
 
+    content->setFixedSize(parameterWidth, y);
     setParameterContent(content);
-    panelHeight_ = 596;
+    panelHeight_ = y + panelContentTop + 46;
     layoutScene();
 }
 
@@ -1662,6 +1779,7 @@ void Window::showPostProcess()
     }
 
     postPanel_ = new MaterialPanel(centralWidget());
+    postPanel_->setGraphicsEffect(new PanelCache(postPanel_, preview_));
     postPanel_->setObjectName("postProcessPanel");
     auto *outer = new QVBoxLayout(postPanel_);
     outer->setContentsMargins(10, 5, 1, 10);
@@ -1893,6 +2011,7 @@ void Window::installCardThumbnails(const Material &material, const std::vector<C
 void Window::refresh()
 {
     const auto &material = commandPreview_ ? *commandPreview_ : revision_.material;
+    restart_->setEnabled(!busy_);
     header_->setEnabled(!busy_);
     panel_->setEnabled(!busy_);
     preferencesPanel_->setEnabled(!busy_);
@@ -3370,6 +3489,128 @@ void Window::clearProject()
     refresh();
 }
 
+void Window::restart()
+{
+    if (busy_ || browser_->isOpen())
+        return;
+    commitNumberEntry(focusWidget());
+    if (activeTool_)
+        rememberToolSettings();
+
+    // Keep the real save destination and dirty flag separate from the temporary
+    // project. Restarting must never overwrite an MTZ or its adjacent textures.
+    QByteArray state;
+    QDataStream out(&state, QIODevice::WriteOnly);
+    const auto motion = preview_->navigation();
+    const auto &post = postSettings_;
+    out << quint32(1) << projectPath_ << hasUnsavedChanges() << saveGeometry()
+        << int(view_) << int(materialView_) << int(selectedMap_) << materialDisplacementOffset_
+        << (activeTool_ ? int(*activeTool_) : -1) << editingFullMaterial() << fullMaterialDefaults_
+        << motion.cameraOffset << motion.model << motion.light << preview_->environmentIndex()
+        << post.enabled << post.autofocus << post.threshold << post.bloom << post.lensFlare
+        << post.lensDirt << post.vignette << post.maxBlur << post.focalDepth << post.maxDistance
+        << postProcessPanel_ << extension_ << exportCone_ << sessionDirectX_ << channelSettings_
+        << savedPropertyChannels_.has_value();
+    for (const auto &path : quickSavePaths_)
+        out << path;
+    for (int i = 0; i < int(Map::Count); ++i)
+        out << revision_.material.hasPreviewMipmaps(Map(i));
+
+    setEnabled(false);
+    connect(&worker_, &QFutureWatcher<WorkResult>::finished, this, [this] { setEnabled(true); },
+        Qt::SingleShotConnection);
+    startWorker("Restarting…", [program = executablePath_, material = revision_.material, state] {
+        QTemporaryDir session;
+        if (!session.isValid())
+            throw Error(session.errorString());
+        writeProject(material, session.filePath("project.matproj"));
+        QFile file(session.filePath("session"));
+        if (!file.open(QIODevice::WriteOnly) || file.write(state) != state.size() || !file.flush())
+            throw Error(file.errorString());
+        file.close();
+
+        QProcess child;
+        child.setProgram(program);
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("MATERIALIZE_RESTART_DIR", session.path());
+        child.setProcessEnvironment(environment);
+        if (!child.startDetached())
+            throw Error("Could not restart Materialize. " + child.errorString());
+
+        // The old window owns the snapshot until the new window acknowledges it.
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (!QFileInfo::exists(session.filePath("ready"))) {
+            if (QFileInfo::exists(session.filePath("failed")) || elapsed.elapsed() > 60000)
+                throw Error("The new window could not restore the project. Your current session is still open.");
+            QThread::msleep(40);
+        }
+        return WorkResult{};
+    }, [](WorkResult) {
+        // quit() sends close events and would ask to discard the restored edits.
+        QCoreApplication::exit(0);
+    }, JobPreview::Continue);
+}
+
+void Window::restoreSession(const QDir &session)
+{
+    QFile file(session.filePath("session"));
+    if (!file.open(QIODevice::ReadOnly))
+        throw Error(file.errorString());
+    QDataStream in(&file);
+    quint32 version = 0;
+    in >> version;
+    if (version != 1)
+        throw Error("Unsupported restart session.");
+    QByteArray geometry;
+    int view, shape, map, tool, environment;
+    bool dirty, fullEditor, full, showPost, trackChannels;
+    PreviewMotion motion;
+    auto &post = postSettings_;
+    in >> projectPath_ >> dirty >> geometry >> view >> shape >> map >> materialDisplacementOffset_
+       >> tool >> fullEditor >> full >> motion.cameraOffset >> motion.model >> motion.light >> environment
+       >> post.enabled >> post.autofocus >> post.threshold >> post.bloom >> post.lensFlare
+       >> post.lensDirt >> post.vignette >> post.maxBlur >> post.focalDepth >> post.maxDistance
+       >> showPost >> extension_ >> exportCone_ >> sessionDirectX_ >> channelSettings_ >> trackChannels;
+    for (auto &path : quickSavePaths_)
+        in >> path;
+    revision_ = {readProject(session.filePath("project.matproj")), nextRevision_++};
+    for (int i = 0; i < int(Map::Count); ++i) {
+        bool mipmaps = true;
+        in >> mipmaps;
+        if (!mipmaps)
+            revision_.material.useBaseLevelForPreview(Map(i));
+    }
+    if (in.status() != QDataStream::Ok || view < 0 || view > int(View::Texture) ||
+        shape < 0 || shape >= int(View::Texture) || map < 0 || map >= int(Map::Count) ||
+        tool < -1 || tool >= int(Tool::Count) || environment < 0 || environment >= 7)
+        throw Error("Invalid restart session.");
+
+    restoreGeometry(geometry);
+    saved_ = dirty ? -1 : revision_.id;
+    if (trackChannels)
+        savedPropertyChannels_ = parameters(Tool::Pack, channelSettings_);
+    updateChannelButtons();
+    if (auto *option = findChild<QRadioButton *>("fileFormat_" + extension_))
+        option->setChecked(true);
+    lastClipboardCommand_ = QApplication::clipboard()->text();
+    materialView_ = View(shape);
+    selectedMap_ = Map(map);
+    preview_->setPostProcess(post);
+    if (tool >= 0)
+        openTool(Tool(tool), fullEditor);
+    else if (View(view) == View::Texture)
+        showMap(selectedMap_);
+    else if (full)
+        showFullMaterial();
+    else
+        setView(View(view));
+    if (showPost)
+        showPostProcess();
+    preview_->restoreNavigation(motion, environment);
+    refresh();
+}
+
 void Window::openProject()
 {
     if (busy_ || browser_->isOpen())
@@ -3690,12 +3931,14 @@ void Window::exportAll()
         const QFileInfo info(path);
         const auto stem = info.absoluteDir().filePath(info.completeBaseName());
         const auto extension = info.suffix();
-        auto paths = exportPaths(revision_.material, stem, extension);
-        const auto count = paths.size();
+        const auto mode = revision_.material.preview.relief;
+        const bool includeCone = exportCone_ && needsCone(mode) && !revision_.material[Map::Height].isNull();
+        auto paths = exportPaths(revision_.material, stem, extension, includeCone);
+        const auto count = paths.size() - int(includeCone);
         return FileBrowser::SavePlan{std::move(paths),
-            [this, material = revision_.material, stem, extension, count] {
-                startJob("Exporting texture maps…", [material, stem, extension] {
-                    exportMaps(material, stem, extension);
+            [this, material = revision_.material, stem, extension, count, includeCone] {
+                startJob("Exporting texture maps…", [material, stem, extension, includeCone] {
+                    exportMaps(material, stem, extension, includeCone);
                     return Material{};
                 }, [this, count](Material) {
                     notify(QStringLiteral("Exported %1 maps").arg(count), 4500);

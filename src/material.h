@@ -53,11 +53,18 @@ struct ToolInfo {
     std::vector<Parameter> parameters;
 };
 
+enum class Relief { Off, Basic, Steep, Pom, Contact, Binary, Relaxed, Robust, Shell };
+inline constexpr std::array reliefIds{"off", "basic", "steep", "pom", "contact", "binary", "relaxed", "robust", "shell"};
+inline bool needsCone(Relief mode) { return mode == Relief::Relaxed || mode == Relief::Robust; }
+
 struct PreviewSettings {
     float metallic = 1, smoothness = 1, parallax = 0.5f, edge = 1, occlusion = 1;
     float lightR = 1, lightG = 1, lightB = 1, intensity = 1;
     float tilingX = 1, tilingY = 1, offsetX = 0, offsetY = 0;
 
+    // parallax is the historical displacement field in both project formats.
+    Relief relief = Relief::Off;
+    float strength = 0, samples = 32, refinement = 5, adaptive = 1;
     bool operator==(const PreviewSettings &) const = default;
 };
 

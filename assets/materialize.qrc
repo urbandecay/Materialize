@@ -40,11 +40,14 @@
     <file>shaders/light_marker.frag</file>
     <file>shaders/light_marker.vert</file>
     <file>shaders/preview_post.frag</file>
+    <file>shaders/resolve_hdr.frag</file>
     <file>shaders/post_samples.glsl</file>
     <file>shaders/exposure_reduce.comp</file>
     <file>shaders/surface.vert</file>
     <file>shaders/surface.tesc</file>
     <file>shaders/surface.tese</file>
+    <file>shaders/cone.comp</file>
+    <file>shaders/relief.glsl</file>
     <file>shaders/material.frag</file>
     <file>shaders/map_tools.glsl</file>
     <file>shaders/color_apply.comp</file>

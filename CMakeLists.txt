@@ -9,6 +9,7 @@ set(CMAKE_AUTORCC ON)
 add_executable(materialize
     src/main.cpp
     src/material.cpp
+    src/cone.cpp
     src/file_browser.cpp
     src/gui_style.cpp
     src/gl_runtime.cpp
@@ -46,7 +47,24 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(materialize PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# Optional integration harness shares the production sources and shader resources.
+get_target_property(relief_sources materialize SOURCES)
+list(REMOVE_ITEM relief_sources src/main.cpp)
+add_executable(relief_test EXCLUDE_FROM_ALL Tests/relief.cpp ${relief_sources})
+target_include_directories(relief_test PRIVATE src)
+target_compile_features(relief_test PRIVATE cxx_std_20)
+target_compile_definitions(relief_test PRIVATE MATERIALIZE_VERSION="${PROJECT_VERSION}")
+target_link_libraries(relief_test PRIVATE $<TARGET_PROPERTY:materialize,LINK_LIBRARIES>)
+target_link_options(relief_test PRIVATE -Wl,--wrap=glClearBufferfv -Wl,--wrap=glReadPixels)
+
 include(GNUInstallDirs)
+find_package(X11 QUIET)
+if(TARGET OpenGL::GLX AND TARGET X11::X11)
+    add_executable(materialize-video-sync src/video_sync.cpp)
+    target_link_libraries(materialize-video-sync PRIVATE X11::X11 OpenGL::GLX)
+    add_dependencies(materialize materialize-video-sync)
+    install(TARGETS materialize-video-sync RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
 install(TARGETS materialize RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(FILES assets/icon.png DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps"
     RENAME materialize-native.png)

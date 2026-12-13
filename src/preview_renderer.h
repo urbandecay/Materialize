@@ -55,6 +55,7 @@ struct PreviewRequest {
     bool temporalAntialiasing = false;
     std::optional<TilePreview> tilePreview;
     std::optional<NormalComparison> normalComparison;
+    QImage cone;
 };
 
 struct PreviewPick {

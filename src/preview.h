@@ -2,11 +2,14 @@
 #pragma once
 
 #include "preview_renderer.h"
+#include "cone.h"
+#include <QFutureWatcher>
 
 #include <QElapsedTimer>
 #include <QFuture>
 #include <QPointF>
 #include <QPointer>
+#include <QProcess>
 #include <QThread>
 #include <QTimer>
 #include <QWidget>
@@ -44,10 +47,16 @@ public:
     void setTileBackendReadyCallback(std::function<void()> callback);
     void afterFramePresented(std::function<void()> callback);
     void resetView();
+    bool cacheOrbitPanels() const { return orbiting() || dragButtons_.testFlag(Qt::RightButton); }
+    bool orbiting() const { return motion_.model != targetMotion_.model; }
+    PreviewMotion navigation() const { return targetMotion_; }
+    int environmentIndex() const { return environmentIndex_; }
+    void restoreNavigation(const PreviewMotion &motion, int environment);
     void resetModelRotation();
     void pickColor(const QImage &texture, std::function<void(QVector4D, QVector2D)> picked);
     void setColorPickSuspended(bool suspended);
     void cancelPick();
+    QString reliefStatus() const;
     QString rendererDescription() const { return frame_.renderer; }
     bool tileBackendKnown() const { return tilePreviewSupported_.has_value(); }
     bool canPreviewTiles() const { return tilePreviewSupported_.value_or(false); }
@@ -73,11 +82,19 @@ private:
     };
 
     void redraw();
-    void redrawFrame();
+    void redrawFrame(bool submitNow = false);
     void invalidateView();
     void cancelFrame();
     QSize pixelViewport() const;
     void startFrame();
+    void scheduleCone();
+    void startCone();
+    QTimer coneDelay_;
+    QFutureWatcher<ConeMap> coneWorker_;
+    std::shared_ptr<std::atomic_bool> coneCancel_;
+    Relief coneMode_ = Relief::Off;
+    qint64 coneHeight_ = 0;
+    ConeMap cone_;
     void present(PreviewFrame frame, QSize viewport, quint64 revision, quint64 viewRevision,
                  std::optional<TileFrameTiming> tileTiming);
     bool colorPickActive() const;
@@ -150,10 +167,15 @@ private:
     PreviewMotion motion_;
     PreviewMotion targetMotion_;
     QElapsedTimer motionClock_;
+    double lastMotionTime_ = 0;
     QElapsedTimer refineClock_;
     double refineRefresh_ = 60;
     qint64 refineTick_ = 0;
     QTimer motionTimer_;
+    QProcess videoSync_;
+    bool syncStarted_ = false;
+    bool waitingForRefresh_ = false;
+    void stopMotion();
     QTimer refineTimer_;
     std::atomic_bool frameCancel_ = false;
     QThread renderThread_;
@@ -162,6 +184,7 @@ private:
     bool textureMipmaps_ = false;
     int environmentIndex_ = 0;
     bool dirty_ = true;
+    bool orbitFrameReady_ = false;
     bool rendering_ = false;
     bool renderingInteractive_ = false;
     bool sliderDown_ = false;
